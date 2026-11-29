@@ -352,7 +352,7 @@ static inline int64_t rld_dec0_fast_dna(const rld_t *e, rlditr_t *itr, int *c)
 		int64_t y;
 		int l, w = 0x333333335555779bll>>(x>>59<<2)&0xf;
 		l = (x >> (64 - w)) - 1;
-		y = x << w >> (64 - l) | 1u << l;
+		y = x << w >> (64 - l) | (int64_t)1 << l; // 1u << l would drop the top bit of runs of 2^32 or more
 		w += l;
 		*c = x << w >> 61;
 		w += 3;
@@ -369,16 +369,16 @@ static inline int64_t rld_dec0_fast_dna(const rld_t *e, rlditr_t *itr, int *c)
 #endif
 
 static inline uint64_t rld_locate_blk(const rld_t *e, rlditr_t *itr, uint64_t k, uint64_t *cnt, uint64_t *sum)
-{
+{ // itr->i stays the chunk of itr->p: reading the next block's header may look into the next chunk
 	int j;
-	uint64_t c = 0, *q, *z = e->frame + (k>>e->ibits) * e->asize1;
-	itr->i = e->z + (*z>>RLD_LBITS);
+	uint64_t c = 0, *q, **qi, *z = e->frame + (k>>e->ibits) * e->asize1;
+	qi = itr->i = e->z + (*z>>RLD_LBITS);
 	q = itr->p = *itr->i + (*z&RLD_LMASK);
 	for (j = 1, *sum = 0; j < e->asize1; ++j) *sum += (cnt[j-1] = z[j]);
 	while (1) { // seek to the small block
 		int type;
 		q += e->ssize;
-		if (q - *itr->i == RLD_LSIZE) q = *++itr->i;
+		if (q - *qi == RLD_LSIZE) q = *++qi;
 		type = rld_block_type(*q);
 		c = type == 2? *q&0x3fffffffffffffffULL : type == 1? *(uint32_t*)q : *(uint16_t*)q;
 		if (*sum + c > k) break;
@@ -397,7 +397,7 @@ static inline uint64_t rld_locate_blk(const rld_t *e, rlditr_t *itr, uint64_t k,
 			for (j = 0; j < e->asize; ++j) cnt[j] += p[j];
 		}
 		*sum += c;
-		itr->p = q;
+		itr->p = q, itr->i = qi;
 	}
 	itr->shead = itr->p;
 	itr->stail = rld_get_stail(e, itr);

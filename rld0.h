@@ -8,7 +8,9 @@
 #include <assert.h>
 #include <stdio.h>
 
-#define RLD_LBITS 23
+#ifndef RLD_LBITS
+#define RLD_LBITS 23 // 2^23 64-bit words (64 MB) per chunk; a test build may set less, for many chunk ends in small indexes
+#endif
 #define RLD_LSIZE (1<<RLD_LBITS)
 #define RLD_LMASK (RLD_LSIZE - 1)
 
@@ -91,7 +93,7 @@ static inline int64_t rld_dec0(const rld_t *e, rlditr_t *itr, int *c)
 	if (x>>63 == 0) {
 		if ((w = 0x333333335555779bll>>(x>>59<<2)&0xf) == 0xb && x>>58 == 0) return 0;
 		l = (x >> (64 - w)) - 1;
-		y = x << w >> (64 - l) | 1u << l;
+		y = x << w >> (64 - l) | (int64_t)1 << l; // 1u << l would drop the top bit of runs of 2^32 or more
 		w += l;
 	} else w = y = 1;
 	*c = x << w >> (64 - e->abits);
