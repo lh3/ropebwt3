@@ -41,8 +41,13 @@ extern "C" {
 	rope_t *rope_init(int max_nodes, int block_len);
 	void rope_destroy(rope_t *rope);
 	int64_t rope_insert_run(rope_t *rope, int64_t x, int a, int64_t rl, rpcache_t *cache);
+	// a new rope with n_new symbols merged in: symbol i is rank[i]>>3&7 at position (rank[i]>>6) - off
+	rope_t *rope_merge_rebuild(const rope_t *r, const int64_t *rank, int64_t n_new, int64_t off, int n_threads,
+							   void (*par_for)(int, void (*)(void*,long,int), void*, long));
 	int rope_rank2a(const rope_t *rope, int64_t x, int64_t y, int64_t *cx, int64_t *cy);
 	#define rope_rank1a(rope, x, cx) rope_rank2a(rope, x, -1, cx, 0)
+	// the first half of rope_rank1a(): the leaf holding symbol x < total; finish with rle_rank1a()
+	const rpnode_t *rope_leaf_at(const rope_t *rope, int64_t x, int64_t cx[6], int64_t *rest);
 
 	void rope_itr_first(const rope_t *rope, rpitr_t *i);
 	const uint8_t *rope_itr_next_block(rpitr_t *i);
