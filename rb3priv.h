@@ -49,6 +49,8 @@ extern int rb3_verbose, rb3_dbg_flag;
 
 // in misc.c
 void rb3_init(void);
+extern int rb3_huge_pages, rb3_dense_rank;
+void rb3_hugepage(void *p, size_t size); // 2 MB pages for a big fresh array, with RB3_HUGEPAGES=1
 
 double rb3_cputime(void);
 double rb3_realtime(void);
