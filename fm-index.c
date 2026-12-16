@@ -264,6 +264,36 @@ static void mg_rank_walks_plain(const rb3_fmi_t *fa, int64_t *rb, const int64_t 
 	}
 }
 
+static void mg_rank_walks_rld(const rb3_fmi_t *fa, int64_t *rb, const int64_t *ks, int w)
+{ // mg_rank_walks_plain() for an FMD: prefetch each walk's index entry, then its blocks, then rank
+	const rld_t *e = fa->e;
+	int64_t ka[RB3_MG_MAX_WALKS], kb[RB3_MG_MAX_WALKS], tot = e->cnt[e->asize];
+	int last[RB3_MG_MAX_WALKS], cc[RB3_MG_MAX_WALKS], act[RB3_MG_MAX_WALKS], j, live = w;
+	for (j = 0; j < w; ++j) ka[j] = fa->acc[1], kb[j] = ks[j], last[j] = 0, act[j] = 1;
+	while (live > 0) {
+		for (j = 0; j < w; ++j) {
+			int64_t r;
+			int c;
+			if (!act[j]) continue;
+			r = rb[kb[j]] >> 3, c = rb[kb[j]] & 7;
+			rb[kb[j]] = (ka[j] + kb[j]) << 6 | c << 3 | last[j];
+			last[j] = cc[j] = c;
+			if (c == 0) { act[j] = 0, --live; continue; }
+			kb[j] = r;
+			__builtin_prefetch(&rb[r], 1);
+			if (ka[j] < tot) rld_prefetch_frame(e, ka[j]);
+		}
+		for (j = 0; j < w; ++j)
+			if (act[j] && ka[j] < tot) rld_prefetch_blk(e, ka[j]);
+		for (j = 0; j < w; ++j) {
+			uint64_t oa[RLD_MAX_ASIZE+1];
+			if (!act[j]) continue;
+			rld_rank1a(e, ka[j], oa);
+			ka[j] = fa->acc[cc[j]] + oa[cc[j]];
+		}
+	}
+}
+
 static void worker_cal_rank(void *data, long k, int tid)
 {
 	mgrank_aux_t *a = (mgrank_aux_t*)data;
@@ -272,7 +302,8 @@ static void worker_cal_rank(void *data, long k, int tid)
 	} else if (a->w > 1 && k >= a->n_solo) {
 		int64_t ks[RB3_MG_MAX_WALKS], i, s = a->n_solo + (k - a->n_solo) * a->w, e = s + a->w < a->n? s + a->w : a->n;
 		for (i = s; i < e; ++i) ks[i - s] = a->order? a->order[i] : i;
-		mg_rank_walks_plain(a->fa, a->rb, ks, e - s);
+		if (a->fa->is_fmd) mg_rank_walks_rld(a->fa, a->rb, ks, e - s);
+		else mg_rank_walks_plain(a->fa, a->rb, ks, e - s);
 	} else {
 		rb3_mg_rank1_plain(a->fa, a->rb, a->order? a->order[k] : k);
 	}
@@ -319,7 +350,7 @@ static void mg_walks(const rb3_fmi_t *fa, int64_t *rb, const int64_t acc[RB3_ASI
 		if (n_lens == acc[1]) order = mg_order_longest(lens, n_lens);
 		else if (rb3_verbose >= 2) fprintf(stderr, "[W::%s] %ld lengths for %ld sequences; keeping the input order\n", __func__, (long)n_lens, (long)acc[1]);
 	}
-	w = fa->r && rb3_mg_walks > 1? (rb3_mg_walks < RB3_MG_MAX_WALKS? rb3_mg_walks : RB3_MG_MAX_WALKS) : 1;
+	w = rb3_mg_walks > 1? (rb3_mg_walks < RB3_MG_MAX_WALKS? rb3_mg_walks : RB3_MG_MAX_WALKS) : 1;
 	if (w > 1) { // group walks only when that leaves at least 4 groups per thread; the first n_threads walks run alone
 		int64_t n_rest = acc[1] > n_threads? acc[1] - n_threads : 0, w_max = n_rest / ((int64_t)n_threads * 4);
 		if (w > w_max) w = w_max > 1? w_max : 1;
@@ -384,7 +415,8 @@ static void worker_rb_init(void *data, long k, int tid)
 	assert(i == end);
 }
 
-void rb3_mg_rank_rld(const rb3_fmi_t *fa, const rld_t *eb, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads)
+void rb3_mg_rank_rld(const rb3_fmi_t *fa, const rld_t *eb, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads,
+					 const int64_t *lens, int64_t n_lens)
 { // the ranks of rb3_mg_rank() for an index eb, walked as a build walks a batch: LF read from rb, not ranked in eb
 	rbinit_aux_t a;
 	int64_t k, n_part, tot;
@@ -408,7 +440,7 @@ void rb3_mg_rank_rld(const rb3_fmi_t *fa, const rld_t *eb, int64_t *rb, int64_t 
 	if (n_threads > 1 && n_part > 1) kt_for(n_threads, worker_rb_init, &a, n_part);
 	else for (k = 0; k < n_part; ++k) worker_rb_init(&a, k, 0);
 	free(a.start); free(a.itr); free(a.cnt);
-	mg_walks(fa, rb, acc, n_threads, 0, 0);
+	mg_walks(fa, rb, acc, n_threads, lens, n_lens);
 }
 
 void rb3_mg_rank_plain(const rb3_fmi_t *fa, int64_t len, const uint8_t *seq, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads)
@@ -496,7 +528,7 @@ void rb3_fmi_merge_rld(mrope_t *r, rld_t *eb, int n_threads, int free_eb)
 	rb3_fmi_init(&fa, 0, r);
 	rb3_fmi_get_acc(&fa, aca);
 	rb = RB3_MALLOC(int64_t, eb->cnt[RB3_ASIZE]);
-	rb3_mg_rank_rld(&fa, eb, rb, acb, n_threads);
+	rb3_mg_rank_rld(&fa, eb, rb, acb, n_threads, 0, 0);
 	if (free_eb) rld_destroy(eb);
 	if (rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] caculated ranks for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)acb[RB3_ASIZE]);
@@ -504,6 +536,132 @@ void rb3_fmi_merge_rld(mrope_t *r, rld_t *eb, int n_threads, int free_eb)
 	if (rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] inserted %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)acb[RB3_ASIZE]);
 	free(rb);
+}
+
+/* Merge two FMDs into an FMD, with no B+-tree: B's walks rank in A's FMD,
+ * and then A's runs and B's symbols are interleaved into runs, in parts on
+ * every thread, and encoded once. rb[i] = P<<6 | c<<3 | bucket, where P, the
+ * position of B's symbol i in the merged BWT, grows with i; so before A's
+ * symbol t come the B symbols with P - i == t. */
+
+typedef struct {
+	const rld_t *ea;
+	const int64_t *rb;
+	int64_t *ta, *ib;  // part k: A symbols [ta[k], ta[k+1]) and B symbols [ib[k], ib[k+1])
+	uint64_t **run;    // part k's runs, l<<3 | c
+	int64_t *n_run;
+} fmdmg_aux_t;
+
+typedef struct {
+	uint64_t *a;
+	int64_t n, m, l; // pending run: l symbols of c
+	int c;
+} fmdmg_out_t;
+
+static inline void fmdmg_put(fmdmg_out_t *o, int c, int64_t l)
+{
+	if (l == 0) return;
+	if (o->l > 0 && o->c == c) { o->l += l; return; }
+	if (o->l > 0) {
+		if (o->n == o->m) {
+			o->m = o->m? o->m + (o->m>>1) : 1024;
+			o->a = RB3_REALLOC(uint64_t, o->a, o->m);
+		}
+		o->a[o->n++] = (uint64_t)o->l << 3 | o->c;
+	}
+	o->c = c, o->l = l;
+}
+
+static void worker_fmdmg(void *data, long k, int tid)
+{
+	fmdmg_aux_t *a = (fmdmg_aux_t*)data;
+	const int64_t *rb = a->rb;
+	int64_t t = a->ta[k], te = a->ta[k+1], i = a->ib[k], ie = a->ib[k+1], l, skip;
+	int c;
+	fmdmg_out_t o;
+	memset(&o, 0, sizeof(o));
+	if (t < te) {
+		rlditr_t itr;
+		uint64_t cnt[RLD_MAX_ASIZE+1];
+		skip = t - (int64_t)rld_itr_seek(a->ea, &itr, t, cnt); // A's symbols before t in this small block
+		while (t < te && (l = rld_dec(a->ea, &itr, &c, 0)) > 0) {
+			if (skip > 0) {
+				if (l <= skip) { skip -= l; continue; }
+				l -= skip, skip = 0;
+			}
+			if (l > te - t) l = te - t;
+			while (l > 0) {
+				int64_t g;
+				while (i < ie && (rb[i]>>6) - i == t) // B symbols before A's symbol t
+					fmdmg_put(&o, rb[i]>>3&7, 1), ++i;
+				g = i < ie? ((rb[i]>>6) - i) - t : l; // A symbols before the next B symbol
+				if (g > l) g = l;
+				fmdmg_put(&o, c, g);
+				t += g, l -= g;
+			}
+		}
+		assert(t == te);
+	}
+	for (; i < ie; ++i) fmdmg_put(&o, rb[i]>>3&7, 1); // after A's last symbol
+	fmdmg_put(&o, 7, 1); // flush the pending run (7 is never a symbol)
+	a->run[k] = o.a, a->n_run[k] = o.n;
+}
+
+static rld_t *mg_interleave(const rld_t *ea, const int64_t *rb, int64_t nb, int n_threads)
+{
+	fmdmg_aux_t a;
+	int64_t k, j, n_part, na = ea->cnt[RB3_ASIZE];
+	rld_t *e;
+	rlditr_t ei;
+	n_part = n_threads > 1? (int64_t)n_threads * 4 : 1;
+	if (n_part > na) n_part = 1;
+	memset(&a, 0, sizeof(a));
+	a.ea = ea, a.rb = rb;
+	a.ta = RB3_CALLOC(int64_t, n_part + 1);
+	a.ib = RB3_CALLOC(int64_t, n_part + 1);
+	a.run = RB3_CALLOC(uint64_t*, n_part);
+	a.n_run = RB3_CALLOC(int64_t, n_part);
+	for (k = 1; k < n_part; ++k) {
+		int64_t lo = a.ib[k-1], hi = nb;
+		a.ta[k] = na / n_part * k;
+		while (lo < hi) { // the first B symbol with at least ta[k] A symbols before it
+			int64_t mid = lo + (hi - lo) / 2;
+			if ((rb[mid]>>6) - mid < a.ta[k]) lo = mid + 1; else hi = mid;
+		}
+		a.ib[k] = lo;
+	}
+	a.ta[n_part] = na, a.ib[n_part] = nb;
+	if (n_threads > 1 && n_part > 1) kt_for(n_threads, worker_fmdmg, &a, n_part);
+	else for (k = 0; k < n_part; ++k) worker_fmdmg(&a, k, 0);
+	e = rld_init(RB3_ASIZE, 3);
+	rld_itr_init(e, &ei, 0);
+	for (k = 0; k < n_part; ++k) { // rld_enc() joins the runs that meet at part ends
+		for (j = 0; j < a.n_run[k]; ++j)
+			rld_enc(e, &ei, a.run[k][j] >> 3, a.run[k][j] & 7);
+		free(a.run[k]);
+	}
+	rld_enc_finish(e, &ei);
+	free(a.ta); free(a.ib); free(a.run); free(a.n_run);
+	return e;
+}
+
+rld_t *rb3_fmd_merge(rld_t *ea, rld_t *eb, int n_threads, int free_inputs, const int64_t *lens, int64_t n_lens)
+{ // the FMD of A then B, as rb3_fmi_merge() gives; ranks in A's FMD, no B+-tree
+	rb3_fmi_t fa;
+	int64_t *rb, acb[RB3_ASIZE+1], nb = eb->cnt[RB3_ASIZE];
+	rld_t *e;
+	rb3_fmi_init(&fa, ea, 0);
+	rb = RB3_MALLOC(int64_t, nb);
+	rb3_mg_rank_rld(&fa, eb, rb, acb, n_threads, lens, n_lens);
+	if (free_inputs) rld_destroy(eb);
+	if (rb3_verbose >= 3)
+		fprintf(stderr, "[M::%s::%.3f*%.2f] caculated ranks for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)nb);
+	e = mg_interleave(ea, rb, nb, n_threads);
+	free(rb);
+	if (free_inputs) rld_destroy(ea);
+	if (rb3_verbose >= 3)
+		fprintf(stderr, "[M::%s::%.3f*%.2f] interleaved %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)nb);
+	return e;
 }
 
 void rb3_fmi_merge_plain2(mrope_t *r, int64_t len, const uint8_t *seq, int n_threads, const int64_t *lens, int64_t n_lens)
