@@ -384,7 +384,13 @@ int main_ssa(int argc, char *argv[])
 		fprintf(stderr, "[E::%s] failed to load the FM-index\n", __func__);
 		return 1;
 	}
-	sa = rb3_ssa_gen2(&f, ssa_shift, n_threads, beg, end);
+	if (rb3_dense_rank && f.e) { // RB3_DENSE_RANK=1: the walks rank in a view of the index with a frame per small block; the .ssa is the same
+		rld_t *e = f.e;
+		f.e = rld_dense_view(e);
+		sa = rb3_ssa_gen2(&f, ssa_shift, n_threads, beg, end);
+		rld_dense_free(f.e);
+		f.e = e;
+	} else sa = rb3_ssa_gen2(&f, ssa_shift, n_threads, beg, end);
 
 	rb3_ssa_dump(sa, fn);
 	rb3_fmi_free(&f);

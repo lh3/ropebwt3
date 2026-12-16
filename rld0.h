@@ -60,6 +60,9 @@ extern "C" {
 	int rld_dump(const rld_t *e, const char *fn);
 	rld_t *rld_restore(const char *fn);
 	rld_t *rld_restore_mmap(const char *fn);
+	// a read-only copy of e, sharing its blocks, with a denser rank index (about a frame per small block) for faster ranks
+	rld_t *rld_dense_view(const rld_t *e);
+	void rld_dense_free(rld_t *d);
 
 	void rld_itr_init(const rld_t *e, rlditr_t *itr, uint64_t k);
 	// itr at the start of the small block holding symbol k < total, to decode from there with rld_dec(); returns that block's first position

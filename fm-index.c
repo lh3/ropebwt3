@@ -651,8 +651,9 @@ rld_t *rb3_fmd_merge2(rld_t *ea, rld_t *eb, int n_threads, int free_inputs, cons
 { // rb3_fmd_merge() with the rank array kept in *rb_ (room for *m_rb symbols) for the next call: freeing hundreds of GB of 4 KB pages takes minutes
 	rb3_fmi_t fa;
 	int64_t *rb, acb[RB3_ASIZE+1], nb = eb->cnt[RB3_ASIZE];
-	rld_t *e;
-	rb3_fmi_init(&fa, ea, 0);
+	rld_t *e, *da;
+	da = rb3_dense_rank? rld_dense_view(ea) : ea; // RB3_DENSE_RANK=1: B's walks rank in A with a frame per small block, scanning 1-2 blocks, not about 8
+	rb3_fmi_init(&fa, da, 0);
 	if (nb > *m_rb) { // realloc() of an mmap()ed block remaps it, with no copy and no free
 		*rb_ = RB3_REALLOC(int64_t, *rb_, nb);
 		rb3_hugepage(*rb_, nb * sizeof(int64_t));
@@ -660,6 +661,7 @@ rld_t *rb3_fmd_merge2(rld_t *ea, rld_t *eb, int n_threads, int free_inputs, cons
 	}
 	rb = *rb_;
 	rb3_mg_rank_rld(&fa, eb, rb, acb, n_threads, lens, n_lens);
+	if (da != ea) rld_dense_free(da);
 	if (free_inputs) rld_destroy(eb);
 	if (rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] caculated ranks for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)nb);

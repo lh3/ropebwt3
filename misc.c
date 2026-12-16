@@ -161,7 +161,15 @@ void rb3_init(void)
 	rb3_realtime();
 	s = getenv("RB3_HUGEPAGES");
 	rb3_huge_pages = s && strcmp(s, "1") == 0;
+	s = getenv("RB3_DENSE_RANK");
+	rb3_dense_rank = s && strcmp(s, "1") == 0;
 }
+
+/* rb3_dense_rank: with RB3_DENSE_RANK=1, merge -F and ssa rank in a view of
+ * the FMD with a frame about every small block (rld_dense_view()), so a rank
+ * scans 1-2 blocks instead of about 8. It costs about 7/8 of the index size in
+ * RAM, and the output is the same. */
+int rb3_dense_rank = 0;
 
 /* rb3_hugepage(): with RB3_HUGEPAGES=1 in the environment, ask Linux to back
  * a big array that has not been touched yet with 2 MB pages, as transparent
