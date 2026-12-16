@@ -63,6 +63,7 @@ extern "C" {
 	// a read-only copy of e, sharing its blocks, with a denser rank index (about a frame per small block) for faster ranks
 	rld_t *rld_dense_view(const rld_t *e);
 	void rld_dense_free(rld_t *d);
+	int64_t rld_file_symbols(const char *fn); // the symbols in an FMD file, from its header; -1 if it is not one
 
 	void rld_itr_init(const rld_t *e, rlditr_t *itr, uint64_t k);
 	// itr at the start of the small block holding symbol k < total, to decode from there with rld_dec(); returns that block's first position

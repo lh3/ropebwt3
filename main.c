@@ -152,6 +152,14 @@ int main_merge(int argc, char *argv[])
 			return 1;
 		}
 		e = fmi.e;
+		for (i = o.ind + 1; i < argc; ++i) { // the rank array, once, for the largest input, from the files' headers: growing it later may copy it
+			int64_t n = rld_file_symbols(argv[i]);
+			if (n > m_rb) m_rb = n;
+		}
+		if (m_rb > 0) {
+			rb = RB3_MALLOC(int64_t, m_rb);
+			rb3_hugepage(rb, m_rb * sizeof(int64_t));
+		}
 		for (i = o.ind + 1; i < argc; ++i) {
 			rb3_fmi_t fb;
 			int64_t n_lens = 0, *lens = 0;

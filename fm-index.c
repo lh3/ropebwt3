@@ -342,6 +342,79 @@ void rb3_mg_rank(const rb3_fmi_t *fa, const rb3_fmi_t *fb, int64_t *rb, int n_th
 	}
 }
 
+/* merge -F's walks: each thread keeps up to w walks going and moves them in
+ * rounds, prefetching every walk's next reads before it ranks any, so their
+ * memory waits overlap, as mg_rank_walks_rld() does for a fixed group. When a
+ * walk ends, its slot takes the next walk from a shared counter, so a few long
+ * walks, as in human assemblies, share their threads with the short ones
+ * instead of leaving the other slots idle. The first round deals the walks
+ * out across threads: with RB3_MG_LONGEST, each thread starts with one of the
+ * n_threads longest. Each walk writes its own entries of rb, so the result
+ * is the same in any order. */
+typedef struct {
+	const rb3_fmi_t *fa;
+	int64_t *rb;
+	const int64_t *order;
+	int64_t n, next; // n walks; next, the next walk to start, taken atomically
+	int n_threads, w;
+} mgpool_t;
+
+static void worker_walk_pool(void *data, long t, int tid)
+{
+	mgpool_t *a = (mgpool_t*)data;
+	const rld_t *e = a->fa->e;
+	const int64_t *acc = a->fa->acc;
+	int64_t ka[RB3_MG_MAX_WALKS], kb[RB3_MG_MAX_WALKS], tot = e->cnt[e->asize];
+	int last[RB3_MG_MAX_WALKS], cc[RB3_MG_MAX_WALKS], act[RB3_MG_MAX_WALKS], rk[RB3_MG_MAX_WALKS], j, live = 0;
+	for (j = 0; j < a->w; ++j) { // slot j of task t starts walk j * n_threads + t
+		int64_t i = (int64_t)j * a->n_threads + t;
+		act[j] = i < a->n;
+		if (act[j]) {
+			ka[j] = acc[1], kb[j] = a->order? a->order[i] : i, last[j] = 0, ++live;
+			__builtin_prefetch(&a->rb[kb[j]], 1);
+		}
+	}
+	while (live > 0) {
+		for (j = 0; j < a->w; ++j) { // as rb3_mg_rank1_plain(), up to the rank
+			int64_t r;
+			int c;
+			rk[j] = 0;
+			if (!act[j]) continue;
+			r = a->rb[kb[j]] >> 3, c = a->rb[kb[j]] & 7;
+			a->rb[kb[j]] = (ka[j] + kb[j]) << 6 | c << 3 | last[j];
+			last[j] = cc[j] = c;
+			if (c == 0) { // this walk is done: the slot starts the next one
+				int64_t i = __sync_fetch_and_add(&a->next, 1);
+				if (i < a->n) {
+					ka[j] = acc[1], kb[j] = a->order? a->order[i] : i, last[j] = 0;
+					__builtin_prefetch(&a->rb[kb[j]], 1);
+				} else act[j] = 0, --live;
+				continue;
+			}
+			kb[j] = r;
+			__builtin_prefetch(&a->rb[r], 1);
+			if (ka[j] < tot) rld_prefetch_frame(e, ka[j]);
+			rk[j] = 1;
+		}
+		for (j = 0; j < a->w; ++j)
+			if (rk[j] && ka[j] < tot) rld_prefetch_blk(e, ka[j]);
+		for (j = 0; j < a->w; ++j) {
+			uint64_t oa[RLD_MAX_ASIZE+1];
+			if (!rk[j]) continue;
+			rld_rank1a(e, ka[j], oa);
+			ka[j] = acc[cc[j]] + oa[cc[j]];
+		}
+	}
+}
+
+static void mg_walk_pool(const rb3_fmi_t *fa, int64_t *rb, const int64_t *order, int64_t n, int n_threads, int w)
+{
+	mgpool_t a;
+	a.fa = fa, a.rb = rb, a.order = order, a.n = n, a.n_threads = n_threads, a.w = w;
+	a.next = (int64_t)w * n_threads; // the first round deals out walks 0 to next-1
+	kt_for(n_threads, worker_walk_pool, &a, n_threads);
+}
+
 static void mg_walks(const rb3_fmi_t *fa, int64_t *rb, const int64_t acc[RB3_ASIZE+1], int n_threads, const int64_t *lens, int64_t n_lens)
 { // the rank walks of a batch, given rb[i] = LF(i)<<3 | BWT[i] for the batch's BWT
 	int64_t k, *order = 0;
@@ -351,6 +424,11 @@ static void mg_walks(const rb3_fmi_t *fa, int64_t *rb, const int64_t acc[RB3_ASI
 		else if (rb3_verbose >= 2) fprintf(stderr, "[W::%s] %ld lengths for %ld sequences; keeping the input order\n", __func__, (long)n_lens, (long)acc[1]);
 	}
 	w = rb3_mg_walks > 1? (rb3_mg_walks < RB3_MG_MAX_WALKS? rb3_mg_walks : RB3_MG_MAX_WALKS) : 1;
+	if (fa->is_fmd && w > 1 && n_threads > 1 && acc[1] > n_threads) { // merge -F: a pool of w walks on each thread
+		mg_walk_pool(fa, rb, order, acc[1], n_threads, w);
+		free(order);
+		return;
+	}
 	if (w > 1) { // group walks only when that leaves at least 4 groups per thread; the first n_threads walks run alone
 		int64_t n_rest = acc[1] > n_threads? acc[1] - n_threads : 0, w_max = n_rest / ((int64_t)n_threads * 4);
 		if (w > w_max) w = w_max > 1? w_max : 1;

@@ -212,6 +212,28 @@ void rld_rank_index(rld_t *e)
 	rld_rank_index2(e, RLD_IBITS_PLUS);
 }
 
+int64_t rld_file_symbols(const char *fn)
+{ // the symbols in an FMD file, from its header only, or -1 if it is not one
+	FILE *fp;
+	char magic[4];
+	int32_t x, i;
+	uint64_t a[3], c, n = 0;
+	if ((fp = fopen(fn, "rb")) == 0) return -1;
+	if (fread(magic, 1, 4, fp) != 4 || strncmp(magic, "RLD\3", 4) != 0 || fread(&x, 4, 1, fp) != 1 || fread(a, 8, 3, fp) != 3) {
+		fclose(fp);
+		return -1;
+	}
+	for (i = 0; i < x>>16; ++i) {
+		if (fread(&c, 8, 1, fp) != 1) {
+			fclose(fp);
+			return -1;
+		}
+		n += c;
+	}
+	fclose(fp);
+	return (int64_t)n;
+}
+
 rld_t *rld_dense_view(const rld_t *e)
 { // a copy of e that shares its blocks but has a frame about every small block, so a rank scans 1-2 blocks, not about 8; free it with rld_dense_free()
 	rld_t *d;
