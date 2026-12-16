@@ -12,6 +12,7 @@ void rb3_build_sais32(int64_t n_seq, int64_t len, char *seq, int n_threads)
 	int32_t i, *SA;
 	uint8_t *T = (uint8_t*)seq;
 	SA = RB3_MALLOC(int32_t, len + sais_extra_len);
+	rb3_hugepage(SA, (len + sais_extra_len) * sizeof(int32_t));
 #ifdef LIBSAIS_OPENMP
 	if (n_threads > 1)
 		libsais_gsa_omp(T, SA, len, sais_extra_len, 0, n_threads);
@@ -32,6 +33,7 @@ void rb3_build_sais64(int64_t n_seq, int64_t len, char *seq, int n_threads)
 	int64_t i, *SA;
 	uint8_t *T = (uint8_t*)seq;
 	SA = RB3_MALLOC(int64_t, len + sais_extra_len);
+	rb3_hugepage(SA, (len + sais_extra_len) * sizeof(int64_t));
 #ifdef LIBSAIS_OPENMP
 	if (n_threads > 1)
 		libsais64_gsa_omp(T, SA, len, sais_extra_len, 0, n_threads);

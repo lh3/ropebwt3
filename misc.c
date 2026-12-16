@@ -1,5 +1,9 @@
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include "rb3priv.h"
 
 int rb3_verbose = 3, rb3_dbg_flag = 0;
@@ -152,6 +156,30 @@ double rb3_percent_cpu(void)
 void rb3_init(void)
 {
 	extern void rb3_bwtl_init(void);
+	const char *s;
 	rb3_bwtl_init();
 	rb3_realtime();
+	s = getenv("RB3_HUGEPAGES");
+	rb3_huge_pages = s && strcmp(s, "1") == 0;
+}
+
+/* rb3_hugepage(): with RB3_HUGEPAGES=1 in the environment, ask Linux to back
+ * a big array that has not been touched yet with 2 MB pages, as transparent
+ * huge pages in "madvise" mode allow. The rank array of a merge holds 8
+ * bytes per symbol (hundreds of GB) and is read at random, so 4 KB pages
+ * miss the TLB on almost every read, and freeing them takes minutes. The
+ * output is the same either way; elsewhere this does nothing. */
+int rb3_huge_pages = 0;
+
+void rb3_hugepage(void *p, size_t size)
+{
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+	uintptr_t a, b;
+	if (!rb3_huge_pages || p == 0) return;
+	a = ((uintptr_t)p + 0x1fffff) & ~(uintptr_t)0x1fffff;
+	b = ((uintptr_t)p + size) & ~(uintptr_t)0x1fffff;
+	if (b > a) madvise((void*)a, b - a, MADV_HUGEPAGE);
+#else
+	(void)p, (void)size;
+#endif
 }

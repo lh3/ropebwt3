@@ -303,10 +303,13 @@ rld_t *rld_restore(const char *fn)
 	if (from_bre && e) return e;
 	if (e == 0) return 0;
 	if (e->n_bytes / 8 > RLD_LSIZE) { // allocate enough memory
+		extern void rb3_hugepage(void *p, size_t size);
 		e->n = (e->n_bytes / 8 + RLD_LSIZE - 1) / RLD_LSIZE;
 		e->z = RLD_REALLOC(uint64_t*, e->z, e->n);
-		for (i = 1; i < e->n; ++i)
+		for (i = 1; i < e->n; ++i) {
 			e->z[i] = RLD_CALLOC(uint64_t, RLD_LSIZE);
+			rb3_hugepage(e->z[i], RLD_LSIZE * 8); // ranks read these blocks at random
+		}
 	}
 	for (i = 0, k = e->n_bytes / 8; i < e->n - 1; ++i, k -= RLD_LSIZE)
 		fread(e->z[i], 8, RLD_LSIZE, fp);
@@ -413,6 +416,13 @@ void rld_rank21(const rld_t *e, uint64_t k, uint64_t l, int c, uint64_t *ok, uin
 	*ol = rld_rank11(e, l, c);
 }
 
+uint64_t rld_itr_seek(const rld_t *e, rlditr_t *itr, uint64_t k, uint64_t *cnt)
+{ // itr at the start of the small block holding symbol k (k < total); cnt[c] gets the count of c before that block; returns the block's first position
+	uint64_t sum;
+	rld_locate_blk(e, itr, k, cnt, &sum);
+	return sum;
+}
+
 int rld_rank1a(const rld_t *e, uint64_t k, uint64_t *ok)
 {
 	uint64_t z, l;
@@ -454,7 +464,9 @@ void rld_rank2a(const rld_t *e, uint64_t k, uint64_t l, uint64_t *ok, uint64_t *
 		rld_rank1a(e, l, ol);
 		return;
 	}
+	rld_prefetch_frame(e, l); // read l's index entry while k is being located
 	y = rld_locate_blk(e, &itr, k-1, ok, &z); // locate the block bracketing k
+	if (y <= l) rld_prefetch_blk(e, l); // l is in a later block; start reading it
 	while (1) { // compute ok[]
 #ifdef _DNA_ONLY
 		len = rld_dec0_fast_dna(e, &itr, &a);
