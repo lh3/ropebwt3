@@ -97,6 +97,9 @@ extern int rb3_mg_walks;   // rank walks per thread, interleaved to overlap memo
 void rb3_mg_rank_plain2(const rb3_fmi_t *fa, int64_t len, const uint8_t *seq, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads,
 						const int64_t *lens, int64_t n_lens);
 void rb3_fmi_merge_plain2(mrope_t *r, int64_t len, const uint8_t *seq, int n_threads, const int64_t *lens, int64_t n_lens);
+// merge an FMD into r as a build merges a batch: the index of rb3_fmi_merge(), with LF read from an array
+void rb3_mg_rank_rld(const rb3_fmi_t *fa, const rld_t *eb, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads);
+void rb3_fmi_merge_rld(mrope_t *r, rld_t *eb, int n_threads, int free_eb);
 
 int64_t rb3_fmi_get_r(const rb3_fmi_t *f);
 int64_t rb3_fmi_get_acc(const rb3_fmi_t *fmi, int64_t acc[RB3_ASIZE+1]);

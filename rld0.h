@@ -62,6 +62,8 @@ extern "C" {
 	rld_t *rld_restore_mmap(const char *fn);
 
 	void rld_itr_init(const rld_t *e, rlditr_t *itr, uint64_t k);
+	// itr at the start of the small block holding symbol k < total, to decode from there with rld_dec(); returns that block's first position
+	uint64_t rld_itr_seek(const rld_t *e, rlditr_t *itr, uint64_t k, uint64_t *cnt);
 	int rld_enc(rld_t *e, rlditr_t *itr, int64_t l, uint8_t c);
 	uint64_t rld_enc_finish(rld_t *e, rlditr_t *itr);
 

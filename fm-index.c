@@ -311,22 +311,10 @@ void rb3_mg_rank(const rb3_fmi_t *fa, const rb3_fmi_t *fb, int64_t *rb, int n_th
 	}
 }
 
-void rb3_mg_rank_plain2(const rb3_fmi_t *fa, int64_t len, const uint8_t *seq, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads,
-						const int64_t *lens, int64_t n_lens)
-{
-	int64_t i, k, c[RB3_ASIZE], *order = 0;
-	int a, w;
-	memset(c, 0, 8 * RB3_ASIZE);
-	for (i = 0; i < len; ++i)
-		++c[seq[i]];
-	for (acc[0] = 0, a = 0; a < RB3_ASIZE; ++a)
-		acc[a+1] = acc[a] + c[a];
-	memset(c, 0, 8 * RB3_ASIZE);
-	for (i = 0; i < len; ++i) {
-		int a = seq[i];
-		rb[i] = (acc[a] + c[a]) << 3 | a;
-		++c[a];
-	}
+static void mg_walks(const rb3_fmi_t *fa, int64_t *rb, const int64_t acc[RB3_ASIZE+1], int n_threads, const int64_t *lens, int64_t n_lens)
+{ // the rank walks of a batch, given rb[i] = LF(i)<<3 | BWT[i] for the batch's BWT
+	int64_t k, *order = 0;
+	int w;
 	if ((rb3_mg_flags & RB3_MG_LONGEST) && lens) {
 		if (n_lens == acc[1]) order = mg_order_longest(lens, n_lens);
 		else if (rb3_verbose >= 2) fprintf(stderr, "[W::%s] %ld lengths for %ld sequences; keeping the input order\n", __func__, (long)n_lens, (long)acc[1]);
@@ -350,6 +338,77 @@ void rb3_mg_rank_plain2(const rb3_fmi_t *fa, int64_t len, const uint8_t *seq, in
 			rb3_mg_rank1_plain(fa, rb, order? order[k] : k);
 	}
 	free(order);
+}
+
+void rb3_mg_rank_plain2(const rb3_fmi_t *fa, int64_t len, const uint8_t *seq, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads,
+						const int64_t *lens, int64_t n_lens)
+{
+	int64_t i, c[RB3_ASIZE];
+	int a;
+	memset(c, 0, 8 * RB3_ASIZE);
+	for (i = 0; i < len; ++i)
+		++c[seq[i]];
+	for (acc[0] = 0, a = 0; a < RB3_ASIZE; ++a)
+		acc[a+1] = acc[a] + c[a];
+	memset(c, 0, 8 * RB3_ASIZE);
+	for (i = 0; i < len; ++i) {
+		int a = seq[i];
+		rb[i] = (acc[a] + c[a]) << 3 | a;
+		++c[a];
+	}
+	mg_walks(fa, rb, acc, n_threads, lens, n_lens);
+}
+
+typedef struct {
+	const rld_t *e;
+	int64_t *rb;
+	const int64_t *acc;
+	int64_t *start;  // part k: symbols [start[k], start[k+1])
+	rlditr_t *itr;   // the iterator at start[k]
+	uint64_t *cnt;   // cnt[k*RB3_ASIZE+c]: the count of c before start[k]
+} rbinit_aux_t;
+
+static void worker_rb_init(void *data, long k, int tid)
+{ // rb[i] = LF(i)<<3 | BWT[i] for part k, decoded from its own small block on
+	rbinit_aux_t *a = (rbinit_aux_t*)data;
+	rlditr_t itr = a->itr[k];
+	int64_t i = a->start[k], end = a->start[k+1], l, c[RB3_ASIZE];
+	int s, b;
+	for (b = 0; b < RB3_ASIZE; ++b) c[b] = a->cnt[k * RB3_ASIZE + b];
+	while (i < end && (l = rld_dec(a->e, &itr, &s, 0)) > 0) {
+		int64_t j, x = (a->acc[s] + c[s]) << 3 | s;
+		if (l > end - i) l = end - i;
+		for (j = 0; j < l; ++j, x += 8) a->rb[i++] = x;
+		c[s] += l;
+	}
+	assert(i == end);
+}
+
+void rb3_mg_rank_rld(const rb3_fmi_t *fa, const rld_t *eb, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads)
+{ // the ranks of rb3_mg_rank() for an index eb, walked as a build walks a batch: LF read from rb, not ranked in eb
+	rbinit_aux_t a;
+	int64_t k, n_part, tot;
+	memcpy(acc, eb->cnt, (RB3_ASIZE+1) * sizeof(int64_t));
+	tot = acc[RB3_ASIZE];
+	n_part = n_threads > 1? (int64_t)n_threads * 4 : 1;
+	if (n_part > tot) n_part = 1;
+	a.e = eb, a.rb = rb, a.acc = acc;
+	a.start = RB3_CALLOC(int64_t, n_part + 1);
+	a.itr = RB3_CALLOC(rlditr_t, n_part);
+	a.cnt = RB3_CALLOC(uint64_t, n_part * RB3_ASIZE);
+	rld_itr_init(eb, &a.itr[0], 0); // part 0 starts at 0, with no counts
+	for (k = 1; k < n_part; ++k) {
+		uint64_t cnt[RLD_MAX_ASIZE+1];
+		int b;
+		a.start[k] = rld_itr_seek(eb, &a.itr[k], tot / n_part * k, cnt);
+		for (b = 0; b < RB3_ASIZE; ++b) a.cnt[k * RB3_ASIZE + b] = cnt[b];
+		if (a.start[k] < a.start[k-1]) a.start[k] = a.start[k-1]; // never happens: block starts only grow
+	}
+	a.start[n_part] = tot;
+	if (n_threads > 1 && n_part > 1) kt_for(n_threads, worker_rb_init, &a, n_part);
+	else for (k = 0; k < n_part; ++k) worker_rb_init(&a, k, 0);
+	free(a.start); free(a.itr); free(a.cnt);
+	mg_walks(fa, rb, acc, n_threads, 0, 0);
 }
 
 void rb3_mg_rank_plain(const rb3_fmi_t *fa, int64_t len, const uint8_t *seq, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads)
@@ -393,12 +452,27 @@ static void worker_mgins(void *data, long c, int tid)
 	}
 }
 
+static void mg_insert(mrope_t *r, const int64_t *rb, const int64_t *aca, const int64_t *acb, int n_threads)
+{ // add the batch's symbols, ranked in rb, to r
+	int c;
+	if (rb3_mg_flags & RB3_MG_REBUILD) {
+		mg_rebuild(r, rb, aca, acb, n_threads);
+	} else {
+		mgins_aux_t aux;
+		aux.rank = rb, aux.aca = aca, aux.acb = acb, aux.r = r;
+		if (n_threads > 1) {
+			kt_for(n_threads < 6? n_threads : 6, worker_mgins, &aux, 6);
+		} else {
+			for (c = 0; c < 6; ++c)
+				worker_mgins(&aux, c, c);
+		}
+	}
+}
+
 void rb3_fmi_merge(mrope_t *r, rb3_fmi_t *fb, int n_threads, int free_fb)
 {
 	rb3_fmi_t fa;
 	int64_t *rb, aca[RB3_ASIZE+1], acb[RB3_ASIZE+1];
-	int c;
-	mgins_aux_t aux;
 
 	rb3_fmi_init(&fa, 0, r);
 	rb3_fmi_get_acc(&fa, aca);
@@ -408,14 +482,25 @@ void rb3_fmi_merge(mrope_t *r, rb3_fmi_t *fb, int n_threads, int free_fb)
 	if (free_fb) rb3_fmi_free(fb);
 	if (rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] caculated ranks for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)acb[RB3_ASIZE]);
+	mg_insert(r, rb, aca, acb, n_threads);
+	if (rb3_verbose >= 3)
+		fprintf(stderr, "[M::%s::%.3f*%.2f] inserted %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)acb[RB3_ASIZE]);
+	free(rb);
+}
 
-	aux.rank = rb, aux.aca = aca, aux.acb = acb, aux.r = r;
-	if (n_threads > 1) {
-		kt_for(n_threads < 6? n_threads : 6, worker_mgins, &aux, 6);
-	} else {
-		for (c = 0; c < 6; ++c)
-			worker_mgins(&aux, c, c);
-	}
+void rb3_fmi_merge_rld(mrope_t *r, rld_t *eb, int n_threads, int free_eb)
+{ // rb3_fmi_merge() for an FMD: the same index, with about a third of the rank work
+	rb3_fmi_t fa;
+	int64_t *rb, aca[RB3_ASIZE+1], acb[RB3_ASIZE+1];
+
+	rb3_fmi_init(&fa, 0, r);
+	rb3_fmi_get_acc(&fa, aca);
+	rb = RB3_MALLOC(int64_t, eb->cnt[RB3_ASIZE]);
+	rb3_mg_rank_rld(&fa, eb, rb, acb, n_threads);
+	if (free_eb) rld_destroy(eb);
+	if (rb3_verbose >= 3)
+		fprintf(stderr, "[M::%s::%.3f*%.2f] caculated ranks for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)acb[RB3_ASIZE]);
+	mg_insert(r, rb, aca, acb, n_threads);
 	if (rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] inserted %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)acb[RB3_ASIZE]);
 	free(rb);
@@ -425,8 +510,6 @@ void rb3_fmi_merge_plain2(mrope_t *r, int64_t len, const uint8_t *seq, int n_thr
 {
 	rb3_fmi_t fa;
 	int64_t *rb, aca[RB3_ASIZE+1], acb[RB3_ASIZE+1];
-	int c;
-	mgins_aux_t aux;
 
 	rb3_fmi_init(&fa, 0, r);
 	rb3_fmi_get_acc(&fa, aca);
@@ -434,18 +517,7 @@ void rb3_fmi_merge_plain2(mrope_t *r, int64_t len, const uint8_t *seq, int n_thr
 	rb3_mg_rank_plain2(&fa, len, seq, rb, acb, n_threads, lens, n_lens);
 	if (rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] caculated ranks for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)acb[RB3_ASIZE]);
-
-	if (rb3_mg_flags & RB3_MG_REBUILD) {
-		mg_rebuild(r, rb, aca, acb, n_threads);
-	} else {
-		aux.rank = rb, aux.aca = aca, aux.acb = acb, aux.r = r;
-		if (n_threads > 1) {
-			kt_for(n_threads < 6? n_threads : 6, worker_mgins, &aux, 6);
-		} else {
-			for (c = 0; c < 6; ++c)
-				worker_mgins(&aux, c, c);
-		}
-	}
+	mg_insert(r, rb, aca, acb, n_threads);
 	if (rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] inserted %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)acb[RB3_ASIZE]);
 	free(rb);

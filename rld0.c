@@ -413,6 +413,13 @@ void rld_rank21(const rld_t *e, uint64_t k, uint64_t l, int c, uint64_t *ok, uin
 	*ol = rld_rank11(e, l, c);
 }
 
+uint64_t rld_itr_seek(const rld_t *e, rlditr_t *itr, uint64_t k, uint64_t *cnt)
+{ // itr at the start of the small block holding symbol k (k < total); cnt[c] gets the count of c before that block; returns the block's first position
+	uint64_t sum;
+	rld_locate_blk(e, itr, k, cnt, &sum);
+	return sum;
+}
+
 int rld_rank1a(const rld_t *e, uint64_t k, uint64_t *ok)
 {
 	uint64_t z, l;
