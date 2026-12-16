@@ -118,7 +118,7 @@ int main_merge(int argc, char *argv[])
 	mrope_t *r;
 	char *fn_tmp = 0;
 
-	while ((c = ketopt(&o, argc, argv, 1, "t:o:S:PdFOw:", 0)) >= 0) {
+	while ((c = ketopt(&o, argc, argv, 1, "t:o:S:PdFOw:W:", 0)) >= 0) {
 		if (c == 't') n_threads = atoi(o.arg);
 		else if (c == 'o') freopen(o.arg, "wb", stdout);
 		else if (c == 'S') fn_tmp = o.arg;
@@ -127,6 +127,7 @@ int main_merge(int argc, char *argv[])
 		else if (c == 'F') fmd_only = to_fmd = 1;
 		else if (c == 'O') rb3_mg_flags |= RB3_MG_LONGEST;
 		else if (c == 'w') rb3_mg_walks = atoi(o.arg) > 1? atoi(o.arg) : 1;
+		else if (c == 'W') rb3_mg_waves = atoi(o.arg) > 0? atoi(o.arg) : 0;
 	}
 	if (argc - o.ind < 2) {
 		fprintf(stdout, "Usage: ropebwt3 merge [options] <base.fmr> <other1.fmr> [...]\n");
@@ -137,6 +138,8 @@ int main_merge(int argc, char *argv[])
 		fprintf(stdout, "  -F         FMD inputs only: rank in the FMD and interleave runs, with no B+-tree (implies -d)\n");
 		fprintf(stdout, "  -O         with -F, walk each input's longest sequences first, from IN.len.gz\n");
 		fprintf(stdout, "  -w INT     with -F, walks per thread, interleaved to overlap memory reads [%d]\n", rb3_mg_walks);
+		fprintf(stdout, "  -W INT     with -F, interleave in INT waves, holding a wave's runs at once; 0: one per %.1f G symbols, at most %d [%d]\n",
+				(double)(1LL<<RB3_MG_WAVE_SHIFT) / 1e9, RB3_MG_MAX_WAVES, rb3_mg_waves);
 		fprintf(stdout, "  -o FILE    output to FILE [stdout]\n");
 		fprintf(stderr, "  -S FILE    save the current index to FILE after each input file []\n");
 		return 1;

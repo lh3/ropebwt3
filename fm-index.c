@@ -622,14 +622,22 @@ void rb3_fmi_merge_rld(mrope_t *r, rld_t *eb, int n_threads, int free_eb)
  * and then A's runs and B's symbols are interleaved into runs, in parts on
  * every thread, and encoded once. rb[i] = P<<6 | c<<3 | bucket, where P, the
  * position of B's symbol i in the merged BWT, grows with i; so before A's
- * symbol t come the B symbols with P - i == t. */
+ * symbol t come the B symbols with P - i == t.
+ *
+ * The parts run in waves (-W): a wave's parts on all threads, then their runs
+ * encoded in order and freed, so only a wave's runs are held at once, at 8
+ * bytes a run, and not every run of the merged index. The runs go to rld_enc()
+ * in the same order whatever the waves, so the output is the same. */
+
+int rb3_mg_waves = 0;
 
 typedef struct {
 	const rld_t *ea;
 	const int64_t *rb;
 	int64_t *ta, *ib;  // part k: A symbols [ta[k], ta[k+1]) and B symbols [ib[k], ib[k+1])
+	int64_t k0;        // the first part of the wave on the threads
 	uint64_t **run;    // part k's runs, l<<3 | c
-	int64_t *n_run;
+	int64_t *n_run, *m_run;
 } fmdmg_aux_t;
 
 typedef struct {
@@ -652,11 +660,11 @@ static inline void fmdmg_put(fmdmg_out_t *o, int c, int64_t l)
 	o->c = c, o->l = l;
 }
 
-static void worker_fmdmg(void *data, long k, int tid)
+static void worker_fmdmg(void *data, long j, int tid)
 {
 	fmdmg_aux_t *a = (fmdmg_aux_t*)data;
 	const int64_t *rb = a->rb;
-	int64_t t = a->ta[k], te = a->ta[k+1], i = a->ib[k], ie = a->ib[k+1], l, skip;
+	int64_t k = a->k0 + j, t = a->ta[k], te = a->ta[k+1], i = a->ib[k], ie = a->ib[k+1], l, skip;
 	int c;
 	fmdmg_out_t o;
 	memset(&o, 0, sizeof(o));
@@ -684,23 +692,29 @@ static void worker_fmdmg(void *data, long k, int tid)
 	}
 	for (; i < ie; ++i) fmdmg_put(&o, rb[i]>>3&7, 1); // after A's last symbol
 	fmdmg_put(&o, 7, 1); // flush the pending run (7 is never a symbol)
-	a->run[k] = o.a, a->n_run[k] = o.n;
+	a->run[k] = o.a, a->n_run[k] = o.n, a->m_run[k] = o.m;
 }
 
 static rld_t *mg_interleave(const rld_t *ea, const int64_t *rb, int64_t nb, int n_threads)
 {
 	fmdmg_aux_t a;
-	int64_t k, j, n_part, na = ea->cnt[RB3_ASIZE];
+	int64_t k, j, n_per, n_wave, n_part, na = ea->cnt[RB3_ASIZE], n_runs = 0, buf = 0, max_buf = 0;
+	double t0, t_parts = 0.0, t_enc = 0.0;
 	rld_t *e;
 	rlditr_t ei;
-	n_part = n_threads > 1? (int64_t)n_threads * 4 : 1;
-	if (n_part > na) n_part = 1;
+	n_per = n_threads > 1? (int64_t)n_threads * 4 : 1; // parts in a wave: r285's one wave had as many
+	n_wave = rb3_mg_waves > 0? rb3_mg_waves : (na + nb) >> RB3_MG_WAVE_SHIFT; // 0: a wave per 2^32 symbols
+	if (rb3_mg_waves <= 0 && n_wave > RB3_MG_MAX_WAVES) n_wave = RB3_MG_MAX_WAVES;
+	if (n_wave < 1 || n_per * n_wave > na) n_wave = 1;
+	if (n_per > na) n_per = 1;
+	n_part = n_per * n_wave;
 	memset(&a, 0, sizeof(a));
 	a.ea = ea, a.rb = rb;
 	a.ta = RB3_CALLOC(int64_t, n_part + 1);
 	a.ib = RB3_CALLOC(int64_t, n_part + 1);
 	a.run = RB3_CALLOC(uint64_t*, n_part);
 	a.n_run = RB3_CALLOC(int64_t, n_part);
+	a.m_run = RB3_CALLOC(int64_t, n_part);
 	for (k = 1; k < n_part; ++k) {
 		int64_t lo = a.ib[k-1], hi = nb;
 		a.ta[k] = na / n_part * k;
@@ -711,17 +725,31 @@ static rld_t *mg_interleave(const rld_t *ea, const int64_t *rb, int64_t nb, int 
 		a.ib[k] = lo;
 	}
 	a.ta[n_part] = na, a.ib[n_part] = nb;
-	if (n_threads > 1 && n_part > 1) kt_for(n_threads, worker_fmdmg, &a, n_part);
-	else for (k = 0; k < n_part; ++k) worker_fmdmg(&a, k, 0);
 	e = rld_init(RB3_ASIZE, 3);
 	rld_itr_init(e, &ei, 0);
-	for (k = 0; k < n_part; ++k) { // rld_enc() joins the runs that meet at part ends
-		for (j = 0; j < a.n_run[k]; ++j)
-			rld_enc(e, &ei, a.run[k][j] >> 3, a.run[k][j] & 7);
-		free(a.run[k]);
+	for (a.k0 = 0; a.k0 < n_part; a.k0 += n_per) { // a wave: its parts on all threads, then their runs encoded in order
+		t0 = rb3_realtime();
+		if (n_threads > 1 && n_per > 1) kt_for(n_threads, worker_fmdmg, &a, n_per);
+		else for (k = 0; k < n_per; ++k) worker_fmdmg(&a, k, 0);
+		t_parts += rb3_realtime() - t0, t0 = rb3_realtime();
+		for (k = a.k0, buf = 0; k < a.k0 + n_per; ++k) buf += a.m_run[k];
+		if (buf > max_buf) max_buf = buf;
+		for (k = a.k0; k < a.k0 + n_per; ++k) { // rld_enc() joins the runs that meet at part ends
+			for (j = 0; j < a.n_run[k]; ++j)
+				rld_enc(e, &ei, a.run[k][j] >> 3, a.run[k][j] & 7);
+			n_runs += a.n_run[k];
+			free(a.run[k]);
+		}
+		t_enc += rb3_realtime() - t0;
 	}
+	t0 = rb3_realtime();
 	rld_enc_finish(e, &ei);
-	free(a.ta); free(a.ib); free(a.run); free(a.n_run);
+	t_enc += rb3_realtime() - t0;
+	if (rb3_verbose >= 3)
+		fprintf(stderr, "[M::%s::%.3f*%.2f] %ld waves of %ld parts; %ld runs, at most %.3f GB of them at once; parts %.3f s, encoding %.3f s; peak RSS %.3f GB\n",
+				__func__, rb3_realtime(), rb3_percent_cpu(), (long)n_wave, (long)n_per, (long)n_runs, max_buf * 8.0 / 1e9,
+				t_parts, t_enc, rb3_peakrss() / 1024.0 / 1024.0 / 1024.0);
+	free(a.ta); free(a.ib); free(a.run); free(a.n_run); free(a.m_run);
 	return e;
 }
 

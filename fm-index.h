@@ -93,6 +93,13 @@ void rb3_fmi_merge_plain(mrope_t *r, int64_t len, const uint8_t *seq, int n_thre
 #define RB3_MG_REBUILD 0x2 // insert by rebuilding each letter's rope on all threads, not one thread per letter
 extern int rb3_mg_flags;   // RB3_MG_* bits
 extern int rb3_mg_walks;   // rank walks per thread, interleaved to overlap memory reads; 1 as r285
+// merge -F interleaves in this many waves, each holding its share of the merged runs at once (8 bytes a run);
+// 0 (the default) picks a wave per 2^RB3_MG_WAVE_SHIFT symbols of the output, at most RB3_MG_MAX_WAVES; 1 as before
+#ifndef RB3_MG_WAVE_SHIFT
+#define RB3_MG_WAVE_SHIFT 32 // a test build may set less, to run small merges in waves by default
+#endif
+#define RB3_MG_MAX_WAVES  64
+extern int rb3_mg_waves;
 // lens[i]: the length of sequence i in the batch, the input order of its sentinels
 void rb3_mg_rank_plain2(const rb3_fmi_t *fa, int64_t len, const uint8_t *seq, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads,
 						const int64_t *lens, int64_t n_lens);
