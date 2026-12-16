@@ -56,6 +56,73 @@ static void worker(void *data, long i, int tid)
 	ssa_gen1(w->km[tid], w->f, w->sa, w->beg + i, &w->buf[tid]);
 }
 
+/* With rb3_ssa_walks > 1 (ssa -w) on an FMD, each thread keeps that many
+ * walks going and moves them in rounds: it prefetches every walk's blocks,
+ * then ranks each, prefetching the next frame, so the memory waits of
+ * different walks overlap. A slot whose walk ends takes the next sentinel
+ * from a shared counter. Each walk writes its own entries, so the .ssa is
+ * the same as ssa_gen1() gives. */
+#define RB3_SSA_MAX_WALKS 64
+int rb3_ssa_walks = 1;
+
+typedef struct {
+	void **km;
+	const rb3_fmi_t *f;
+	rb3_ssa_t *sa;
+	int64_t beg, end, next; // sentinels [beg, end); next, the next one to start, taken atomically
+	int n_threads, w;
+} ssapool_t;
+
+static void worker_ssa_pool(void *data, long t, int tid)
+{
+	ssapool_t *p = (ssapool_t*)data;
+	const rb3_fmi_t *f = p->f;
+	const rld_t *e = f->e;
+	rb3_ssa_t *sa = p->sa;
+	void *km = p->km[tid];
+	int64_t k[RB3_SSA_MAX_WALKS], k0[RB3_SSA_MAX_WALKS], l[RB3_SSA_MAX_WALKS], mask = (1LL<<sa->ss) - 1;
+	uint64_v buf[RB3_SSA_MAX_WALKS];
+	int act[RB3_SSA_MAX_WALKS], j, live = 0;
+	memset(buf, 0, sizeof(buf));
+	for (j = 0; j < p->w; ++j) { // slot j of task t starts sentinel beg + j * n_threads + t
+		int64_t i = p->beg + (int64_t)j * p->n_threads + t;
+		act[j] = i < p->end;
+		if (act[j]) k[j] = k0[j] = i, l[j] = 0, ++live, rld_prefetch_frame(e, i);
+	}
+	while (live > 0) {
+		for (j = 0; j < p->w; ++j)
+			if (act[j]) rld_prefetch_blk(e, k[j]);
+		for (j = 0; j < p->w; ++j) { // as ssa_gen1(), one step
+			uint64_t ok[RLD_MAX_ASIZE+1];
+			int c;
+			size_t i;
+			if (!act[j]) continue;
+			++l[j];
+			c = rld_rank1a(e, k[j], ok);
+			k[j] = f->acc[c] + ok[c];
+			if (c) {
+				if (((k[j] - f->acc[1]) & mask) == 0) {
+					int64_t x = (k[j] - f->acc[1]) >> sa->ss;
+					assert(x < sa->n_ssa);
+					sa->ssa[x] = l[j];
+					Kgrow(km, uint64_t, buf[j].a, buf[j].n, buf[j].m);
+					buf[j].a[buf[j].n++] = x;
+				}
+				rld_prefetch_frame(e, k[j]);
+				continue;
+			}
+			sa->r2i[k[j]] = k0[j]; // the walk is done
+			for (i = 0; i < buf[j].n; ++i)
+				sa->ssa[buf[j].a[i]] = (l[j] - 1 - sa->ssa[buf[j].a[i]]) << sa->ms | k0[j];
+			buf[j].n = 0;
+			k[j] = __sync_fetch_and_add(&p->next, 1);
+			if (k[j] < p->end) k0[j] = k[j], l[j] = 0, rld_prefetch_frame(e, k[j]);
+			else act[j] = 0, --live;
+		}
+	}
+	for (j = 0; j < p->w; ++j) kfree(km, buf[j].a);
+}
+
 rb3_ssa_t *rb3_ssa_gen2(const rb3_fmi_t *f, int ssa_shift, int n_threads, int64_t beg, int64_t end)
 { // walk only the sequences of sentinels [beg, end); the rest of the arrays stay 0, for rb3_ssa_or()
 	rb3_ssa_t *sa;
@@ -79,7 +146,13 @@ rb3_ssa_t *rb3_ssa_gen2(const rb3_fmi_t *f, int ssa_shift, int n_threads, int64_
 	w->buf = RB3_CALLOC(uint64_v, n_threads);
 	w->sa = sa, w->f = f, w->beg = beg;
 
-	if (end > beg) kt_for(n_threads, worker, w, end - beg);
+	if (end > beg && f->is_fmd && rb3_ssa_walks > 1) { // a pool of walks on each thread
+		ssapool_t p;
+		p.km = w->km, p.f = f, p.sa = sa, p.beg = beg, p.end = end, p.n_threads = n_threads;
+		p.w = rb3_ssa_walks < RB3_SSA_MAX_WALKS? rb3_ssa_walks : RB3_SSA_MAX_WALKS;
+		p.next = beg + (int64_t)p.w * n_threads; // the first round deals out the sentinels before next
+		kt_for(n_threads, worker_ssa_pool, &p, n_threads);
+	} else if (end > beg) kt_for(n_threads, worker, w, end - beg);
 
 	for (i = 0; i < n_threads; ++i)
 		km_destroy(w->km[i]);
@@ -328,11 +401,12 @@ int main_ssa(int argc, char *argv[])
 	char *fn = 0;
 	ketopt_t o = KETOPT_INIT;
 
-	while ((c = ketopt(&o, argc, argv, 1, "t:s:o:r:m", 0)) >= 0) {
+	while ((c = ketopt(&o, argc, argv, 1, "t:s:o:r:mw:", 0)) >= 0) {
 		if (c == 't') n_threads = atoi(o.arg);
 		else if (c == 's') ssa_shift = atoi(o.arg);
 		else if (c == 'o') fn = o.arg;
 		else if (c == 'm') join = 1;
+		else if (c == 'w') rb3_ssa_walks = atoi(o.arg) > 1? atoi(o.arg) : 1;
 		else if (c == 'r') {
 			char *p;
 			beg = strtoll(o.arg, &p, 10);
@@ -350,6 +424,7 @@ int main_ssa(int argc, char *argv[])
 		fprintf(stderr, "  -s INT     sample rate one SA per 2**INT bases [%d]\n", ssa_shift);
 		fprintf(stderr, "  -r INT,INT walk only the sequences of sentinels FIRST to END-1, for a part to join with -m []\n");
 		fprintf(stderr, "  -m         join parts made with -r into one .ssa\n");
+		fprintf(stderr, "  -w INT     walks per thread, interleaved to overlap memory reads (FMD) [%d]\n", rb3_ssa_walks);
 		fprintf(stderr, "  -o FILE    output to file [stdout]\n");
 		return 1;
 	}
