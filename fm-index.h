@@ -88,6 +88,16 @@ void rb3_mg_rank_plain(const rb3_fmi_t *fa, int64_t len, const uint8_t *seq, int
 void rb3_fmi_merge(mrope_t *r, rb3_fmi_t *fb, int n_threads, int free_fb);
 void rb3_fmi_merge_plain(mrope_t *r, int64_t len, const uint8_t *seq, int n_threads);
 
+// Options for merging a batch into a rope (build); none changes the output.
+#define RB3_MG_LONGEST 0x1 // walk the batch's longest sequences first in the rank step
+#define RB3_MG_REBUILD 0x2 // insert by rebuilding each letter's rope on all threads, not one thread per letter
+extern int rb3_mg_flags;   // RB3_MG_* bits
+extern int rb3_mg_walks;   // rank walks per thread, interleaved to overlap memory reads; 1 as r285
+// lens[i]: the length of sequence i in the batch, the input order of its sentinels
+void rb3_mg_rank_plain2(const rb3_fmi_t *fa, int64_t len, const uint8_t *seq, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads,
+						const int64_t *lens, int64_t n_lens);
+void rb3_fmi_merge_plain2(mrope_t *r, int64_t len, const uint8_t *seq, int n_threads, const int64_t *lens, int64_t n_lens);
+
 int64_t rb3_fmi_get_r(const rb3_fmi_t *f);
 int64_t rb3_fmi_get_acc(const rb3_fmi_t *fmi, int64_t acc[RB3_ASIZE+1]);
 int64_t rb3_fmi_retrieve(const rb3_fmi_t *f, int64_t k, kstring_t *s);
