@@ -510,6 +510,7 @@ void rb3_fmi_merge(mrope_t *r, rb3_fmi_t *fb, int n_threads, int free_fb)
 	rb3_fmi_get_acc(&fa, aca);
 	rb3_fmi_get_acc(fb, acb);
 	rb = RB3_MALLOC(int64_t, acb[RB3_ASIZE]);
+	rb3_hugepage(rb, acb[RB3_ASIZE] * sizeof(int64_t));
 	rb3_mg_rank(&fa, fb, rb, n_threads);
 	if (free_fb) rb3_fmi_free(fb);
 	if (rb3_verbose >= 3)
@@ -528,6 +529,7 @@ void rb3_fmi_merge_rld(mrope_t *r, rld_t *eb, int n_threads, int free_eb)
 	rb3_fmi_init(&fa, 0, r);
 	rb3_fmi_get_acc(&fa, aca);
 	rb = RB3_MALLOC(int64_t, eb->cnt[RB3_ASIZE]);
+	rb3_hugepage(rb, eb->cnt[RB3_ASIZE] * sizeof(int64_t));
 	rb3_mg_rank_rld(&fa, eb, rb, acb, n_threads, 0, 0);
 	if (free_eb) rld_destroy(eb);
 	if (rb3_verbose >= 3)
@@ -645,22 +647,35 @@ static rld_t *mg_interleave(const rld_t *ea, const int64_t *rb, int64_t nb, int 
 	return e;
 }
 
-rld_t *rb3_fmd_merge(rld_t *ea, rld_t *eb, int n_threads, int free_inputs, const int64_t *lens, int64_t n_lens)
-{ // the FMD of A then B, as rb3_fmi_merge() gives; ranks in A's FMD, no B+-tree
+rld_t *rb3_fmd_merge2(rld_t *ea, rld_t *eb, int n_threads, int free_inputs, const int64_t *lens, int64_t n_lens, int64_t **rb_, int64_t *m_rb)
+{ // rb3_fmd_merge() with the rank array kept in *rb_ (room for *m_rb symbols) for the next call: freeing hundreds of GB of 4 KB pages takes minutes
 	rb3_fmi_t fa;
 	int64_t *rb, acb[RB3_ASIZE+1], nb = eb->cnt[RB3_ASIZE];
 	rld_t *e;
 	rb3_fmi_init(&fa, ea, 0);
-	rb = RB3_MALLOC(int64_t, nb);
+	if (nb > *m_rb) { // realloc() of an mmap()ed block remaps it, with no copy and no free
+		*rb_ = RB3_REALLOC(int64_t, *rb_, nb);
+		rb3_hugepage(*rb_, nb * sizeof(int64_t));
+		*m_rb = nb;
+	}
+	rb = *rb_;
 	rb3_mg_rank_rld(&fa, eb, rb, acb, n_threads, lens, n_lens);
 	if (free_inputs) rld_destroy(eb);
 	if (rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] caculated ranks for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)nb);
 	e = mg_interleave(ea, rb, nb, n_threads);
-	free(rb);
 	if (free_inputs) rld_destroy(ea);
 	if (rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] interleaved %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)nb);
+	return e;
+}
+
+rld_t *rb3_fmd_merge(rld_t *ea, rld_t *eb, int n_threads, int free_inputs, const int64_t *lens, int64_t n_lens)
+{ // the FMD of A then B, as rb3_fmi_merge() gives; ranks in A's FMD, no B+-tree
+	int64_t *rb = 0, m_rb = 0;
+	rld_t *e;
+	e = rb3_fmd_merge2(ea, eb, n_threads, free_inputs, lens, n_lens, &rb, &m_rb);
+	free(rb);
 	return e;
 }
 
@@ -672,6 +687,7 @@ void rb3_fmi_merge_plain2(mrope_t *r, int64_t len, const uint8_t *seq, int n_thr
 	rb3_fmi_init(&fa, 0, r);
 	rb3_fmi_get_acc(&fa, aca);
 	rb = RB3_MALLOC(int64_t, len);
+	rb3_hugepage(rb, len * sizeof(int64_t));
 	rb3_mg_rank_plain2(&fa, len, seq, rb, acb, n_threads, lens, n_lens);
 	if (rb3_verbose >= 3)
 		fprintf(stderr, "[M::%s::%.3f*%.2f] caculated ranks for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)acb[RB3_ASIZE]);

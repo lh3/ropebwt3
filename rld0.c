@@ -303,10 +303,13 @@ rld_t *rld_restore(const char *fn)
 	if (from_bre && e) return e;
 	if (e == 0) return 0;
 	if (e->n_bytes / 8 > RLD_LSIZE) { // allocate enough memory
+		extern void rb3_hugepage(void *p, size_t size);
 		e->n = (e->n_bytes / 8 + RLD_LSIZE - 1) / RLD_LSIZE;
 		e->z = RLD_REALLOC(uint64_t*, e->z, e->n);
-		for (i = 1; i < e->n; ++i)
+		for (i = 1; i < e->n; ++i) {
 			e->z[i] = RLD_CALLOC(uint64_t, RLD_LSIZE);
+			rb3_hugepage(e->z[i], RLD_LSIZE * 8); // ranks read these blocks at random
+		}
 	}
 	for (i = 0, k = e->n_bytes / 8; i < e->n - 1; ++i, k -= RLD_LSIZE)
 		fread(e->z[i], 8, RLD_LSIZE, fp);

@@ -104,6 +104,7 @@ void rb3_fmi_merge_rld(mrope_t *r, rld_t *eb, int n_threads, int free_eb);
 // the FMD of ea then eb, with no B+-tree: ranks in ea's FMD, then the runs interleaved on every thread
 // lens, if not 0: the length of each of eb's sequences, both strands, for RB3_MG_LONGEST
 rld_t *rb3_fmd_merge(rld_t *ea, rld_t *eb, int n_threads, int free_inputs, const int64_t *lens, int64_t n_lens);
+rld_t *rb3_fmd_merge2(rld_t *ea, rld_t *eb, int n_threads, int free_inputs, const int64_t *lens, int64_t n_lens, int64_t **rb, int64_t *m_rb);
 
 int64_t rb3_fmi_get_r(const rb3_fmi_t *f);
 int64_t rb3_fmi_get_acc(const rb3_fmi_t *fmi, int64_t acc[RB3_ASIZE+1]);

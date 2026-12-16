@@ -144,6 +144,7 @@ int main_merge(int argc, char *argv[])
 
 	if (fmd_only) { // FMD to FMD: no B+-tree at any point
 		rld_t *e;
+		int64_t *rb = 0, m_rb = 0; // one rank array for every input
 		rb3_fmi_restore(&fmi, argv[o.ind], 0);
 		if (fmi.e == 0) {
 			if (rb3_verbose >= 1) fprintf(stderr, "ERROR: -F needs FMD inputs; failed to load '%s' as FMD\n", argv[o.ind]);
@@ -159,6 +160,7 @@ int main_merge(int argc, char *argv[])
 				if (rb3_verbose >= 1) fprintf(stderr, "ERROR: -F needs FMD inputs; failed to load '%s' as FMD\n", argv[i]);
 				if (fb.r) mr_destroy(fb.r);
 				rld_destroy(e);
+				free(rb);
 				return 1;
 			}
 			if (rb3_mg_flags & RB3_MG_LONGEST) {
@@ -168,12 +170,13 @@ int main_merge(int argc, char *argv[])
 				if (lens == 0 && rb3_verbose >= 2) fprintf(stderr, "[W::%s] no '%s'; walking '%s' in its own order\n", __func__, fn, argv[i]);
 				free(fn);
 			}
-			e = rb3_fmd_merge(e, fb.e, n_threads, 1, lens, n_lens);
+			e = rb3_fmd_merge2(e, fb.e, n_threads, 1, lens, n_lens, &rb, &m_rb);
 			free(lens);
 			if (rb3_verbose >= 3) fprintf(stderr, "[M::%s::%.3f*%.2f] merged file '%s'\n", __func__, rb3_realtime(), rb3_percent_cpu(), argv[i]);
 		}
 		rld_dump(e, "-");
 		rld_destroy(e);
+		free(rb);
 		return 0;
 	}
 
