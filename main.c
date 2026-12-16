@@ -1,5 +1,7 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 #include "rb3priv.h"
 #include "fm-index.h"
 #include "io.h"
@@ -18,6 +20,7 @@ int main_fa2line(int argc, char *argv[]);
 int main_fa2kmer(int argc, char *argv[]);
 int main_plain2fmd(int argc, char *argv[]);
 int main_stat(int argc, char *argv[]);
+int main_sid(int argc, char *argv[]);
 
 static int usage(FILE *fp)
 {
@@ -33,6 +36,7 @@ static int usage(FILE *fp)
 	fprintf(fp, "    merge      merge BWTs\n");
 	fprintf(fp, "    plain2fmd  convert BWT in plain text to FMD\n");
 	fprintf(fp, "    ssa        generate sampled suffix array\n");
+	fprintf(fp, "    sid        write the sequence names in a file that -M maps\n");
 	fprintf(fp, "  Miscellaneous:\n");
 	fprintf(fp, "    get        retrieve the i-th sequence from BWT\n");
 	fprintf(fp, "    stat       basic statistics of BWT\n");
@@ -55,6 +59,7 @@ int main(int argc, char *argv[])
 	else if (strcmp(argv[1], "build") == 0) ret = main_build(argc-1, argv+1);
 	else if (strcmp(argv[1], "merge") == 0) ret = main_merge(argc-1, argv+1);
 	else if (strcmp(argv[1], "ssa") == 0) ret = main_ssa(argc-1, argv+1);
+	else if (strcmp(argv[1], "sid") == 0) ret = main_sid(argc-1, argv+1);
 	else if (strcmp(argv[1], "stat") == 0) ret = main_stat(argc-1, argv+1);
 	else if (strcmp(argv[1], "suffix") == 0) ret = main_suffix(argc-1, argv+1);
 	else if (strcmp(argv[1], "get") == 0) ret = main_get(argc-1, argv+1);
@@ -81,26 +86,95 @@ int main(int argc, char *argv[])
 	return 0;
 }
 
+static int64_t *read_lens2(const char *fn, int64_t *n)
+{ // the lengths in a names file (name, then length, per line), twice each: an index holds both strands
+	gzFile fp;
+	char buf[0x10000];
+	int64_t m = 0, *a = 0;
+	*n = 0;
+	if ((fp = gzopen(fn, "r")) == 0) return 0;
+	while (gzgets(fp, buf, sizeof(buf)) != 0) {
+		char *p = buf, *q;
+		long long l;
+		while (*p && *p != '\t' && *p != ' ' && *p != '\n') ++p;
+		if (*p != '\t' && *p != ' ') continue;
+		l = strtoll(p + 1, &q, 10);
+		if (q == p + 1) continue;
+		if (*n + 2 > m) {
+			m = m? m<<1 : 1024;
+			a = (int64_t*)realloc(a, m * sizeof(int64_t));
+		}
+		a[(*n)++] = l, a[(*n)++] = l;
+	}
+	gzclose(fp);
+	return a;
+}
+
 int main_merge(int argc, char *argv[])
 {
-	int32_t c, i, n_threads = 1;
+	int32_t c, i, n_threads = 1, to_fmd = 0, fmd_only = 0;
 	ketopt_t o = KETOPT_INIT;
 	rb3_fmi_t fmi;
 	mrope_t *r;
 	char *fn_tmp = 0;
 
-	while ((c = ketopt(&o, argc, argv, 1, "t:o:S:", 0)) >= 0) {
+	while ((c = ketopt(&o, argc, argv, 1, "t:o:S:PdFOw:", 0)) >= 0) {
 		if (c == 't') n_threads = atoi(o.arg);
 		else if (c == 'o') freopen(o.arg, "wb", stdout);
 		else if (c == 'S') fn_tmp = o.arg;
+		else if (c == 'P') rb3_mg_flags |= RB3_MG_REBUILD;
+		else if (c == 'd') to_fmd = 1;
+		else if (c == 'F') fmd_only = to_fmd = 1;
+		else if (c == 'O') rb3_mg_flags |= RB3_MG_LONGEST;
+		else if (c == 'w') rb3_mg_walks = atoi(o.arg) > 1? atoi(o.arg) : 1;
 	}
 	if (argc - o.ind < 2) {
 		fprintf(stdout, "Usage: ropebwt3 merge [options] <base.fmr> <other1.fmr> [...]\n");
 		fprintf(stdout, "Options:\n");
 		fprintf(stdout, "  -t INT     number of threads [%d]\n", n_threads);
-		fprintf(stdout, "  -o FILE    output FMR to FILE [stdout]\n");
+		fprintf(stdout, "  -P         insert by rebuilding the B+-trees on all threads (more RAM)\n");
+		fprintf(stdout, "  -d         output in the fermi-delta format (FMD), not FMR\n");
+		fprintf(stdout, "  -F         FMD inputs only: rank in the FMD and interleave runs, with no B+-tree (implies -d)\n");
+		fprintf(stdout, "  -O         with -F, walk each input's longest sequences first, from IN.len.gz\n");
+		fprintf(stdout, "  -w INT     with -F, walks per thread, interleaved to overlap memory reads [%d]\n", rb3_mg_walks);
+		fprintf(stdout, "  -o FILE    output to FILE [stdout]\n");
 		fprintf(stderr, "  -S FILE    save the current index to FILE after each input file []\n");
 		return 1;
+	}
+
+	if (fmd_only) { // FMD to FMD: no B+-tree at any point
+		rld_t *e;
+		rb3_fmi_restore(&fmi, argv[o.ind], 0);
+		if (fmi.e == 0) {
+			if (rb3_verbose >= 1) fprintf(stderr, "ERROR: -F needs FMD inputs; failed to load '%s' as FMD\n", argv[o.ind]);
+			if (fmi.r) mr_destroy(fmi.r);
+			return 1;
+		}
+		e = fmi.e;
+		for (i = o.ind + 1; i < argc; ++i) {
+			rb3_fmi_t fb;
+			int64_t n_lens = 0, *lens = 0;
+			rb3_fmi_restore(&fb, argv[i], 0);
+			if (fb.e == 0) {
+				if (rb3_verbose >= 1) fprintf(stderr, "ERROR: -F needs FMD inputs; failed to load '%s' as FMD\n", argv[i]);
+				if (fb.r) mr_destroy(fb.r);
+				rld_destroy(e);
+				return 1;
+			}
+			if (rb3_mg_flags & RB3_MG_LONGEST) {
+				char *fn = (char*)malloc(strlen(argv[i]) + 8);
+				sprintf(fn, "%s.len.gz", argv[i]);
+				lens = read_lens2(fn, &n_lens);
+				if (lens == 0 && rb3_verbose >= 2) fprintf(stderr, "[W::%s] no '%s'; walking '%s' in its own order\n", __func__, fn, argv[i]);
+				free(fn);
+			}
+			e = rb3_fmd_merge(e, fb.e, n_threads, 1, lens, n_lens);
+			free(lens);
+			if (rb3_verbose >= 3) fprintf(stderr, "[M::%s::%.3f*%.2f] merged file '%s'\n", __func__, rb3_realtime(), rb3_percent_cpu(), argv[i]);
+		}
+		rld_dump(e, "-");
+		rld_destroy(e);
+		return 0;
 	}
 
 	rb3_fmi_restore(&fmi, argv[o.ind], 0);
@@ -113,12 +187,15 @@ int main_merge(int argc, char *argv[])
 	for (i = o.ind + 1; i < argc; ++i) {
 		rb3_fmi_t fb;
 		rb3_fmi_restore(&fb, argv[i], 0);
-		if (fb.e == 0 && fb.r == 0) {
+		if (fb.e == 0 && fb.r == 0) { // r285 stops here and writes what it has; a partial index is an error
 			if (rb3_verbose >= 1)
 				fprintf(stderr, "ERROR: failed to load FMR/FMD file '%s'\n", argv[i]);
-			break;
+			mr_destroy(r);
+			return 1;
 		}
-		rb3_fmi_merge(r, &fb, n_threads, 1);
+		if (fb.is_fmd) rb3_fmi_merge_rld(r, fb.e, n_threads, 1);
+		else rb3_fmi_merge(r, &fb, n_threads, 1);
+		if (rb3_verbose >= 3) fprintf(stderr, "[M::%s::%.3f*%.2f] merged file '%s'\n", __func__, rb3_realtime(), rb3_percent_cpu(), argv[i]);
 		if (fn_tmp) {
 			FILE *fp;
 			fp = fopen(fn_tmp, "w");
@@ -127,8 +204,15 @@ int main_merge(int argc, char *argv[])
 			if (rb3_verbose >= 3) fprintf(stderr, "[M::%s::%.3f*%.2f] saved the current index to '%s'\n", __func__, rb3_realtime(), rb3_percent_cpu(), fn_tmp);
 		}
 	}
-	mr_dump(r, stdout);
-	mr_destroy(r);
+	if (to_fmd) {
+		rld_t *e;
+		e = rb3_enc_fmr2fmd(r, 0, 1); // frees r
+		rld_dump(e, "-");
+		rld_destroy(e);
+	} else {
+		mr_dump(r, stdout);
+		mr_destroy(r);
+	}
 	return 0;
 }
 
@@ -448,5 +532,24 @@ int main_stat(int argc, char *argv[])
 	printf("%ld T\n", (long)(fmi.acc[5] - fmi.acc[4]));
 	printf("%ld N\n", (long)(fmi.acc[6] - fmi.acc[5]));
 	rb3_fmi_free(&fmi);
+	return 0;
+}
+
+int main_sid(int argc, char *argv[])
+{
+	int64_t n;
+	if (argc != 2) {
+		fprintf(stderr, "Usage: ropebwt3 sid <idx.fmd.len.gz> > <idx.fmd.sid>\n");
+		fprintf(stderr, "Notes: the input may also be uncompressed, or - for stdin. With -M, sw and\n");
+		fprintf(stderr, "       mem -p map <idx.fmd>.sid instead of reading <idx.fmd>.len.gz.\n");
+		return 1;
+	}
+	n = rb3_sid_dump(argv[1], stdout);
+	if (n < 0) { // main() returns 0 whatever a command returns, so exit here
+		fprintf(stderr, "ERROR: failed to write the sequence names of \"%s\"\n", argv[1]);
+		exit(1);
+	}
+	if (rb3_verbose >= 3)
+		fprintf(stderr, "[M::%s] wrote %ld sequence names\n", __func__, (long)n);
 	return 0;
 }

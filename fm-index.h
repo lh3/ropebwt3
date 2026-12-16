@@ -33,7 +33,30 @@ typedef struct {
 	int64_t m, n_ssa; // m: number of sequences/sentinels; n_ssa: size of the ssa[] array below
 	uint64_t *r2i; // rank -> index, of size m; when you reach a sentinel via backward search, r2i[] tells you the sequence ID in [0,m)
 	uint64_t *ssa; // sampled suffix array; of size n_ssa
+	// set only when the .ssa is mapped (rb3_ssa_map()), and r2i and ssa are then
+	// NULL: both arrays as they are in the file, 4 bytes past an 8-byte boundary
+	const uint8_t *r2i_m, *ssa_m;
+	void *map;
+	size_t map_len;
 } rb3_ssa_t;
+
+// r2i[i] and ssa[i], wherever they are; memcpy() reads an unaligned entry of a
+// mapped .ssa, and compiles to one load on arm64 and x86-64
+static inline uint64_t rb3_ssa_r2i(const rb3_ssa_t *sa, int64_t i)
+{
+	uint64_t x;
+	if (sa->map == 0) return sa->r2i[i];
+	memcpy(&x, sa->r2i_m + (i << 3), 8);
+	return x;
+}
+
+static inline uint64_t rb3_ssa_val(const rb3_ssa_t *sa, int64_t i)
+{
+	uint64_t x;
+	if (sa->map == 0) return sa->ssa[i];
+	memcpy(&x, sa->ssa_m + (i << 3), 8);
+	return x;
+}
 
 typedef struct {
 	int64_t sid, pos;
@@ -65,6 +88,23 @@ void rb3_mg_rank_plain(const rb3_fmi_t *fa, int64_t len, const uint8_t *seq, int
 void rb3_fmi_merge(mrope_t *r, rb3_fmi_t *fb, int n_threads, int free_fb);
 void rb3_fmi_merge_plain(mrope_t *r, int64_t len, const uint8_t *seq, int n_threads);
 
+// Options for merging a batch into a rope (build); none changes the output.
+#define RB3_MG_LONGEST 0x1 // walk the batch's longest sequences first in the rank step
+#define RB3_MG_REBUILD 0x2 // insert by rebuilding each letter's rope on all threads, not one thread per letter
+extern int rb3_mg_flags;   // RB3_MG_* bits
+extern int rb3_mg_walks;   // rank walks per thread, interleaved to overlap memory reads; 1 as r285
+// lens[i]: the length of sequence i in the batch, the input order of its sentinels
+void rb3_mg_rank_plain2(const rb3_fmi_t *fa, int64_t len, const uint8_t *seq, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads,
+						const int64_t *lens, int64_t n_lens);
+void rb3_fmi_merge_plain2(mrope_t *r, int64_t len, const uint8_t *seq, int n_threads, const int64_t *lens, int64_t n_lens);
+// merge an FMD into r as a build merges a batch: the index of rb3_fmi_merge(), with LF read from an array
+void rb3_mg_rank_rld(const rb3_fmi_t *fa, const rld_t *eb, int64_t *rb, int64_t acc[RB3_ASIZE+1], int n_threads,
+					 const int64_t *lens, int64_t n_lens);
+void rb3_fmi_merge_rld(mrope_t *r, rld_t *eb, int n_threads, int free_eb);
+// the FMD of ea then eb, with no B+-tree: ranks in ea's FMD, then the runs interleaved on every thread
+// lens, if not 0: the length of each of eb's sequences, both strands, for RB3_MG_LONGEST
+rld_t *rb3_fmd_merge(rld_t *ea, rld_t *eb, int n_threads, int free_inputs, const int64_t *lens, int64_t n_lens);
+
 int64_t rb3_fmi_get_r(const rb3_fmi_t *f);
 int64_t rb3_fmi_get_acc(const rb3_fmi_t *fmi, int64_t acc[RB3_ASIZE+1]);
 int64_t rb3_fmi_retrieve(const rb3_fmi_t *f, int64_t k, kstring_t *s);
@@ -78,7 +118,11 @@ int64_t rb3_ssa_multi(void *km, const rb3_fmi_t *f, const rb3_ssa_t *ssa, int64_
 void rb3_ssa_destroy(rb3_ssa_t *sa);
 int rb3_ssa_dump(const rb3_ssa_t *sa, const char *fn);
 rb3_ssa_t *rb3_ssa_restore(const char *fn);
+rb3_ssa_t *rb3_ssa_map(const char *fn);
 rb3_ssa_t *rb3_ssa_gen(const rb3_fmi_t *f, int ssa_shift, int n_threads);
+// the part of the .ssa that the walks from sentinels [beg, end) write; parts join with rb3_ssa_or()
+rb3_ssa_t *rb3_ssa_gen2(const rb3_fmi_t *f, int ssa_shift, int n_threads, int64_t beg, int64_t end);
+int rb3_ssa_or(rb3_ssa_t *sa, const rb3_ssa_t *b);
 
 int rb3_fmi_load_all(rb3_fmi_t *f, const char *fn, int32_t load_flag);
 
