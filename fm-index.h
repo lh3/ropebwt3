@@ -120,6 +120,9 @@ int rb3_ssa_dump(const rb3_ssa_t *sa, const char *fn);
 rb3_ssa_t *rb3_ssa_restore(const char *fn);
 rb3_ssa_t *rb3_ssa_map(const char *fn);
 rb3_ssa_t *rb3_ssa_gen(const rb3_fmi_t *f, int ssa_shift, int n_threads);
+// the part of the .ssa that the walks from sentinels [beg, end) write; parts join with rb3_ssa_or()
+rb3_ssa_t *rb3_ssa_gen2(const rb3_fmi_t *f, int ssa_shift, int n_threads, int64_t beg, int64_t end);
+int rb3_ssa_or(rb3_ssa_t *sa, const rb3_ssa_t *b);
 
 int rb3_fmi_load_all(rb3_fmi_t *f, const char *fn, int32_t load_flag);
 
