@@ -43,6 +43,7 @@ void rb3_bopt_init(rb3_bopt_t *opt)
 typedef struct {
 	int64_t len;
 	uint8_t *bwt;
+	int64_t n_lens, *lens; // sequence lengths, for RB3_MG_LONGEST
 } step_t;
 
 typedef struct {
@@ -51,6 +52,23 @@ typedef struct {
 	rb3_seqio_t *fp;
 	mrope_t *r;
 } pipeline_t;
+
+static int64_t *seq_lens(int64_t len, const char *s, int64_t *n_lens)
+{ // the length of each NULL-terminated sequence in s, in order; 0 unless RB3_MG_LONGEST
+	const char *p = s, *end = s + len, *q;
+	int64_t n = 0, m = 0, *a = 0;
+	*n_lens = 0;
+	if (!(rb3_mg_flags & RB3_MG_LONGEST)) return 0;
+	while (p < end && (q = (const char*)memchr(p, 0, end - p)) != 0) {
+		if (n == m) {
+			m = m? m<<1 : 1024;
+			a = RB3_REALLOC(int64_t, a, m);
+		}
+		a[n++] = q - p, p = q + 1;
+	}
+	*n_lens = n;
+	return a;
+}
 
 static void *worker_pipeline(void *shared, int step, void *in)
 {
@@ -66,6 +84,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			int32_t n_threads = p->id == 0? p->opt->n_threads : p->opt->sais_threads;
 			if (rb3_verbose >= 3) fprintf(stderr, "[M::%s::%.3f*%.2f] read %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)seq.l);
 			t = RB3_CALLOC(step_t, 1);
+			t->lens = seq_lens(seq.l, seq.s, &t->n_lens); // before sais overwrites the sequences
 			rb3_build_sais(n_seq, seq.l, seq.s, n_threads);
 			if (rb3_verbose >= 3) fprintf(stderr, "[M::%s::%.3f*%.2f] constructed partial BWT for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)seq.l);
 			t->len = seq.l, t->bwt = (uint8_t*)seq.s;
@@ -75,9 +94,9 @@ static void *worker_pipeline(void *shared, int step, void *in)
 	} else if (step == 1) {
 		int32_t n_threads = p->opt->n_threads - p->opt->sais_threads;
 		if (p->r == 0) p->r = rb3_enc_plain2fmr(t->len, t->bwt, p->opt->max_nodes, p->opt->block_len, n_threads);
-		else rb3_fmi_merge_plain(p->r, t->len, t->bwt, n_threads);
+		else rb3_fmi_merge_plain2(p->r, t->len, t->bwt, n_threads, t->lens, t->n_lens);
 		if (rb3_verbose >= 3) fprintf(stderr, "[M::%s::%.3f*%.2f] encoded/merged the partial BWT for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)t->len);
-		free(t->bwt); free(t);
+		free(t->bwt); free(t->lens); free(t);
 	}
 	return 0;
 }
@@ -113,6 +132,9 @@ static int usage_build(FILE *fp, const rb3_bopt_t *opt)
 	fprintf(fp, "    -m NUM      batch size [7G]\n");
 	fprintf(fp, "    -t INT      total number of threads [%d]\n", opt->n_threads);
 	fprintf(fp, "    -p INT      #threads for sais and run sais and merge together (more RAM) [%d]\n", opt->sais_threads);
+	fprintf(fp, "    -P          merge by rebuilding the B+-trees on all threads (more RAM)\n");
+	fprintf(fp, "    -O          in the merge, walk the longest sequences of a batch first\n");
+	fprintf(fp, "    -w INT      merge walks per thread, interleaved to overlap memory reads [%d]\n", rb3_mg_walks);
 	fprintf(fp, "    -l INT      leaf block size in B+-tree [%d]\n", opt->block_len);
 	fprintf(fp, "    -n INT      max number children per internal node [%d]\n", opt->max_nodes);
 	fprintf(fp, "    -2          use the ropebwt2 algorithm (libsais by default)\n");
@@ -143,11 +165,14 @@ int main_build(int argc, char *argv[])
 	char *fn_in = 0, *fn_tmp = 0;
 
 	rb3_bopt_init(&opt);
-	while ((c = ketopt(&o, argc, argv, 1, "l:n:m:t:2sri:LFRo:dbTS:p:e", 0)) >= 0) {
+	while ((c = ketopt(&o, argc, argv, 1, "l:n:m:t:2sri:LFRo:dbTS:p:ePOw:", 0)) >= 0) {
 		// algorithm
 		if (c == 'm') opt.batch_size = rb3_parse_num(o.arg);
 		else if (c == 't') opt.n_threads = atoi(o.arg);
 		else if (c == 'p') opt.sais_threads = atoi(o.arg);
+		else if (c == 'P') rb3_mg_flags |= RB3_MG_REBUILD;
+		else if (c == 'O') rb3_mg_flags |= RB3_MG_LONGEST;
+		else if (c == 'w') rb3_mg_walks = atoi(o.arg) > 1? atoi(o.arg) : 1;
 		else if (c == 'l') opt.block_len = atoi(o.arg);
 		else if (c == 'n') opt.max_nodes = atoi(o.arg);
 		else if (c == '2') opt.flag |= RB3_BF_USE_RB2;
@@ -217,15 +242,17 @@ int main_build(int argc, char *argv[])
 				mr_insert_multi(r, seq.l, (uint8_t*)seq.s, (opt.n_threads > 1));
 				if (rb3_verbose >= 3) fprintf(stderr, "[M::%s::%.3f*%.2f] inserted %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)seq.l);
 			} else { // use libsais
+				int64_t n_lens, *lens = seq_lens(seq.l, seq.s, &n_lens); // before sais overwrites the sequences
 				rb3_build_sais(n_seq, seq.l, seq.s, opt.n_threads);
 				if (rb3_verbose >= 3) fprintf(stderr, "[M::%s::%.3f*%.2f] constructed partial BWT for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)seq.l);
 				if (r == 0) {
 					r = rb3_enc_plain2fmr(seq.l, (uint8_t*)seq.s, opt.max_nodes, opt.block_len, opt.n_threads);
 					if (rb3_verbose >= 3) fprintf(stderr, "[M::%s::%.3f*%.2f] encoded the partial BWT for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)seq.l);
 				} else {
-					rb3_fmi_merge_plain(r, seq.l, (uint8_t*)seq.s, opt.n_threads);
+					rb3_fmi_merge_plain2(r, seq.l, (uint8_t*)seq.s, opt.n_threads, lens, n_lens);
 					if (rb3_verbose >= 3) fprintf(stderr, "[M::%s::%.3f*%.2f] merged the partial BWT for %ld symbols\n", __func__, rb3_realtime(), rb3_percent_cpu(), (long)seq.l);
 				}
+				free(lens);
 			}
 		}
 		rb3_seq_close(fp);

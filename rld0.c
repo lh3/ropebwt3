@@ -160,16 +160,20 @@ int rld_enc(rld_t *e, rlditr_t *itr, int64_t l, uint8_t c)
 	return 0;
 }
 
-void rld_rank_index(rld_t *e)
-{
+static void rld_rank_index2(rld_t *e, int ibits_plus)
+{ // the rank index, with a frame every 2**ibits symbols, where 2**(ibits - ibits_plus) is about the symbols in a small block
 	uint64_t last, n_blks, i, k, cnt[RLD_MAX_ASIZE];
 	int j;
 
 	n_blks = e->n_bytes * 8 / 64 / e->ssize + 1;
 	last = rld_last_blk(e);
-	e->ibits = ilog2(e->mcnt[0] / n_blks) + RLD_IBITS_PLUS;
+	e->ibits = ilog2(e->mcnt[0] / n_blks) + ibits_plus;
 	e->n_frames = ((e->mcnt[0] + (1ll<<e->ibits) - 1) >> e->ibits) + 1;
 	e->frame = RLD_CALLOC(uint64_t, e->n_frames * e->asize1);
+	{ // ranks read the frames at random
+		extern void rb3_hugepage(void *p, size_t size);
+		rb3_hugepage(e->frame, e->n_frames * e->asize1 * sizeof(uint64_t));
+	}
 	e->frame[0] = 0;
 	for (j = 0; j < e->asize; ++j) cnt[j] = 0;
 	for (i = e->ssize, k = 1; i <= last; i += e->ssize) {
@@ -201,6 +205,28 @@ void rld_rank_index(rld_t *e)
 				e->frame[x + j] = e->frame[x - e->asize1 + j];
 		}
 	}
+}
+
+void rld_rank_index(rld_t *e)
+{
+	rld_rank_index2(e, RLD_IBITS_PLUS);
+}
+
+rld_t *rld_dense_view(const rld_t *e)
+{ // a copy of e that shares its blocks but has a frame about every small block, so a rank scans 1-2 blocks, not about 8; free it with rld_dense_free()
+	rld_t *d;
+	d = RLD_MALLOC(rld_t, 1);
+	*d = *e;
+	d->frame = 0;
+	rld_rank_index2(d, 0);
+	return d;
+}
+
+void rld_dense_free(rld_t *d)
+{
+	if (d == 0) return;
+	free(d->frame);
+	free(d);
 }
 
 uint64_t rld_enc_finish(rld_t *e, rlditr_t *itr)
@@ -303,10 +329,13 @@ rld_t *rld_restore(const char *fn)
 	if (from_bre && e) return e;
 	if (e == 0) return 0;
 	if (e->n_bytes / 8 > RLD_LSIZE) { // allocate enough memory
+		extern void rb3_hugepage(void *p, size_t size);
 		e->n = (e->n_bytes / 8 + RLD_LSIZE - 1) / RLD_LSIZE;
 		e->z = RLD_REALLOC(uint64_t*, e->z, e->n);
-		for (i = 1; i < e->n; ++i)
+		for (i = 1; i < e->n; ++i) {
 			e->z[i] = RLD_CALLOC(uint64_t, RLD_LSIZE);
+			rb3_hugepage(e->z[i], RLD_LSIZE * 8); // ranks read these blocks at random
+		}
 	}
 	for (i = 0, k = e->n_bytes / 8; i < e->n - 1; ++i, k -= RLD_LSIZE)
 		fread(e->z[i], 8, RLD_LSIZE, fp);
@@ -413,6 +442,13 @@ void rld_rank21(const rld_t *e, uint64_t k, uint64_t l, int c, uint64_t *ok, uin
 	*ol = rld_rank11(e, l, c);
 }
 
+uint64_t rld_itr_seek(const rld_t *e, rlditr_t *itr, uint64_t k, uint64_t *cnt)
+{ // itr at the start of the small block holding symbol k (k < total); cnt[c] gets the count of c before that block; returns the block's first position
+	uint64_t sum;
+	rld_locate_blk(e, itr, k, cnt, &sum);
+	return sum;
+}
+
 int rld_rank1a(const rld_t *e, uint64_t k, uint64_t *ok)
 {
 	uint64_t z, l;
@@ -454,7 +490,9 @@ void rld_rank2a(const rld_t *e, uint64_t k, uint64_t l, uint64_t *ok, uint64_t *
 		rld_rank1a(e, l, ol);
 		return;
 	}
+	rld_prefetch_frame(e, l); // read l's index entry while k is being located
 	y = rld_locate_blk(e, &itr, k-1, ok, &z); // locate the block bracketing k
+	if (y <= l) rld_prefetch_blk(e, l); // l is in a later block; start reading it
 	while (1) { // compute ok[]
 #ifdef _DNA_ONLY
 		len = rld_dec0_fast_dna(e, &itr, &a);
