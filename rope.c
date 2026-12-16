@@ -176,6 +176,11 @@ static rpnode_t *rope_count_to_leaf(const rope_t *rope, int64_t x, int64_t cx[6]
 	return v;
 }
 
+const rpnode_t *rope_leaf_at(const rope_t *rope, int64_t x, int64_t cx[6], int64_t *rest)
+{ // the bottom entry holding symbol x < total, the counts before its leaf, and x's offset in the leaf
+	return rope_count_to_leaf(rope, x, cx, rest);
+}
+
 int rope_rank2a(const rope_t *rope, int64_t x, int64_t y, int64_t *cx, int64_t *cy)
 {
 	rpnode_t *v;
@@ -203,6 +208,235 @@ int rope_rank2a(const rope_t *rope, int64_t x, int64_t y, int64_t *cx, int64_t *
 	}
 	assert(c >= 0);
 	return c;
+}
+
+/*****************************
+ *** Rebuild with inserts ***
+ *****************************/
+
+// A rope rebuilt with new symbols merged in, instead of inserted one by one.
+// Every insert position is known before the merge, so the old leaves are cut
+// into pieces and each piece is merged and re-encoded by its own thread; only
+// allocation and the tree above the leaves are built on one thread.
+
+typedef struct {
+	int64_t l, c[6];
+	int n_bytes;
+	uint8_t *buf; // encoded runs, without the 2-byte header
+} rbblk_t;
+
+typedef struct {
+	int64_t n, m;
+	rbblk_t *a;
+	uint8_t *cur;
+	int cur_bytes, cur_sym;
+	int64_t cur_len, cur_l, cur_c[6];
+} rbout_t;
+
+typedef struct {
+	const rope_t *r;
+	const rpnode_t **leaf;  // the old bottom entries, in order
+	int64_t *start;         // old position of each leaf's first symbol
+	const int64_t *rank;    // new symbol i: pos = (rank[i]>>6) - off, symbol rank[i]>>3&7
+	int64_t n_new, off;
+	int64_t *lb, *nb;       // part k: leaves [lb[k],lb[k+1]), new symbols [nb[k],nb[k+1])
+	rbout_t *out;
+	int cap;                // bytes of runs per new leaf
+} rbaux_t;
+
+static inline int64_t rb_q(const rbaux_t *a, int64_t i) { return ((a->rank[i]>>6) - a->off) - i; } // old symbols before new symbol i
+
+static void rbo_flush_block(rbout_t *o)
+{
+	rbblk_t *b;
+	if (o->cur_bytes == 0) return;
+	if (o->n == o->m) {
+		o->m = o->m? o->m<<1 : 16;
+		o->a = (rbblk_t*)realloc(o->a, o->m * sizeof(rbblk_t));
+	}
+	b = &o->a[o->n++];
+	b->l = o->cur_l, b->n_bytes = o->cur_bytes, b->buf = o->cur;
+	memcpy(b->c, o->cur_c, 48);
+	o->cur = 0, o->cur_bytes = 0, o->cur_l = 0;
+	memset(o->cur_c, 0, 48);
+}
+
+static inline void rbo_put_run(rbout_t *o, int c, int64_t l, int cap)
+{ // append an encoded run; start a new leaf when this one is full
+	if (o->cur == 0) o->cur = (uint8_t*)malloc(cap + 8);
+	o->cur_bytes += rle_enc1(o->cur + o->cur_bytes, c, l);
+	o->cur_l += l, o->cur_c[c] += l;
+	if (o->cur_bytes + 8 > cap) rbo_flush_block(o);
+}
+
+static inline void rbo_add(rbout_t *o, int c, int64_t l, int cap)
+{ // add symbols, joining a run with the one before
+	if (l == 0) return;
+	if (o->cur_len > 0 && o->cur_sym == c) { o->cur_len += l; return; }
+	if (o->cur_len > 0) rbo_put_run(o, o->cur_sym, o->cur_len, cap);
+	o->cur_sym = c, o->cur_len = l;
+}
+
+static void rb_worker(void *data, long k, int tid)
+{
+	rbaux_t *a = (rbaux_t*)data;
+	rbout_t *o = &a->out[k];
+	int64_t j, i = a->nb[k], ie = a->nb[k+1], pos;
+	memset(o, 0, sizeof(rbout_t));
+	pos = a->start[a->lb[k]];
+	for (j = a->lb[k]; j < a->lb[k+1]; ++j) {
+		const uint8_t *q = (const uint8_t*)a->leaf[j]->p, *end = q + 2 + *rle_nptr(q);
+		for (q += 2; q < end;) {
+			int c;
+			int64_t l, t;
+			rle_dec1(q, c, l);
+			while (l > 0) {
+				while (i < ie && rb_q(a, i) == pos) // new symbols before the next old symbol
+					rbo_add(o, a->rank[i]>>3&7, 1, a->cap), ++i;
+				t = i < ie? rb_q(a, i) - pos : l; // old symbols before the next new one
+				if (t > l) t = l;
+				rbo_add(o, c, t, a->cap);
+				l -= t, pos += t;
+			}
+		}
+	}
+	for (; i < ie; ++i) // new symbols after the last old one in this piece
+		rbo_add(o, a->rank[i]>>3&7, 1, a->cap);
+	if (o->cur_len > 0) rbo_put_run(o, o->cur_sym, o->cur_len, a->cap);
+	rbo_flush_block(o);
+}
+
+static void rb_count_leaves(const rpnode_t *u, int64_t *n)
+{
+	int i;
+	if (u->is_bottom) { *n += u->n; return; }
+	for (i = 0; i < u->n; ++i) rb_count_leaves(u[i].p, n);
+}
+
+static void rb_collect_leaves(const rpnode_t *u, const rpnode_t **a, int64_t *k)
+{
+	int i;
+	for (i = 0; i < u->n; ++i)
+		if (u->is_bottom) a[(*k)++] = &u[i];
+		else rb_collect_leaves(u[i].p, a, k);
+}
+
+typedef struct {
+	rbaux_t *a;
+	uint8_t **dst;
+	int64_t *first; // first new leaf of each part
+} rbcopy_t;
+
+static void rb_copy_worker(void *data, long k, int tid)
+{
+	rbcopy_t *c = (rbcopy_t*)data;
+	rbout_t *o = &c->a->out[k];
+	int64_t j;
+	for (j = 0; j < o->n; ++j) {
+		uint8_t *d = c->dst[c->first[k] + j];
+		*rle_nptr(d) = o->a[j].n_bytes;
+		memcpy(d + 2, o->a[j].buf, o->a[j].n_bytes);
+		free(o->a[j].buf);
+	}
+}
+
+rope_t *rope_merge_rebuild(const rope_t *r, const int64_t *rank, int64_t n_new, int64_t off, int n_threads,
+						   void (*par_for)(int, void (*)(void*,long,int), void*, long))
+{
+	rbaux_t a;
+	rbcopy_t cp;
+	rope_t *nr;
+	int64_t n_leaf = 0, k, j, n_part, tot_old = 0, n_blk = 0, per, fill;
+	rpnode_t *lev, *next;
+	int64_t n_lev;
+	if (n_new == 0) return 0;
+	memset(&a, 0, sizeof(a));
+	a.r = r, a.rank = rank, a.n_new = n_new, a.off = off;
+	a.cap = (r->block_len - 2 - RLE_MIN_SPACE) * 3 / 4; // leave room, so a later insert rarely splits at once
+	rb_count_leaves(r->root, &n_leaf);
+	a.leaf = (const rpnode_t**)malloc(n_leaf * sizeof(void*));
+	a.start = (int64_t*)malloc((n_leaf + 1) * sizeof(int64_t));
+	k = 0, rb_collect_leaves(r->root, a.leaf, &k);
+	for (j = 0; j < n_leaf; ++j) a.start[j] = tot_old, tot_old += a.leaf[j]->l;
+	a.start[n_leaf] = tot_old;
+
+	// cut the old leaves into pieces of about the same length, and give each
+	// piece the new symbols that go after its first old symbol's predecessors
+	n_part = (int64_t)n_threads * 16;
+	if (n_part > n_leaf) n_part = n_leaf > 0? n_leaf : 1;
+	a.lb = (int64_t*)calloc(n_part + 1, sizeof(int64_t));
+	a.nb = (int64_t*)calloc(n_part + 1, sizeof(int64_t));
+	for (k = 1, j = 0; k < n_part; ++k) {
+		int64_t want = tot_old / n_part * k;
+		while (j < n_leaf && a.start[j] < want) ++j;
+		a.lb[k] = j;
+	}
+	a.lb[n_part] = n_leaf;
+	for (k = 1; k < n_part; ++k) {
+		int64_t lo = a.nb[k-1], hi = n_new, s = a.start[a.lb[k]];
+		while (lo < hi) { // the first new symbol with at least s old symbols before it
+			int64_t mid = lo + (hi - lo) / 2;
+			if (rb_q(&a, mid) < s) lo = mid + 1; else hi = mid;
+		}
+		a.nb[k] = lo;
+	}
+	a.nb[n_part] = n_new;
+	a.out = (rbout_t*)calloc(n_part, sizeof(rbout_t));
+	if (n_threads > 1 && par_for) par_for(n_threads, rb_worker, &a, n_part);
+	else for (k = 0; k < n_part; ++k) rb_worker(&a, k, 0);
+
+	// allocate the new leaves in order, then copy them on every thread
+	nr = (rope_t*)calloc(1, sizeof(rope_t));
+	nr->max_nodes = r->max_nodes, nr->block_len = r->block_len;
+	nr->node = mp_init(sizeof(rpnode_t) * nr->max_nodes);
+	nr->leaf = mp_init(nr->block_len);
+	cp.a = &a;
+	cp.first = (int64_t*)malloc((n_part + 1) * sizeof(int64_t));
+	for (k = 0; k < n_part; ++k) cp.first[k] = n_blk, n_blk += a.out[k].n;
+	cp.first[n_part] = n_blk;
+	cp.dst = (uint8_t**)malloc(n_blk * sizeof(uint8_t*));
+	for (j = 0; j < n_blk; ++j) cp.dst[j] = (uint8_t*)mp_alloc((mempool_t*)nr->leaf);
+	if (n_threads > 1 && par_for) par_for(n_threads, rb_copy_worker, &cp, n_part);
+	else for (k = 0; k < n_part; ++k) rb_copy_worker(&cp, k, 0);
+
+	// the bottom entries, then each level above, three quarters full
+	lev = (rpnode_t*)calloc(n_blk, sizeof(rpnode_t));
+	for (k = 0, j = 0; k < n_part; ++k) {
+		int64_t t;
+		for (t = 0; t < a.out[k].n; ++t, ++j) {
+			int b;
+			lev[j].p = (rpnode_t*)cp.dst[j], lev[j].l = a.out[k].a[t].l;
+			memcpy(lev[j].c, a.out[k].a[t].c, 48);
+			for (b = 0; b < 6; ++b) nr->c[b] += lev[j].c[b];
+		}
+		free(a.out[k].a);
+	}
+	n_lev = n_blk;
+	fill = nr->max_nodes * 3 / 4;
+	for (per = 1;; ++per) { // per: the level, from the bottom
+		int64_t n_next = (n_lev + fill - 1) / fill, t;
+		next = (rpnode_t*)calloc(n_next, sizeof(rpnode_t));
+		for (t = 0; t < n_next; ++t) {
+			int64_t s = t * fill, e = s + fill < n_lev? s + fill : n_lev, x;
+			rpnode_t *u = (rpnode_t*)mp_alloc((mempool_t*)nr->node);
+			memcpy(u, lev + s, (e - s) * sizeof(rpnode_t));
+			u->n = e - s, u->is_bottom = (per == 1);
+			next[t].p = u;
+			for (x = s; x < e; ++x) {
+				int b;
+				next[t].l += lev[x].l;
+				for (b = 0; b < 6; ++b) next[t].c[b] += lev[x].c[b];
+			}
+		}
+		free(lev);
+		lev = next, n_lev = n_next;
+		if (n_lev == 1) break;
+	}
+	nr->root = lev[0].p;
+	free(lev);
+	free(cp.dst); free(cp.first);
+	free(a.out); free(a.lb); free(a.nb); free(a.leaf); free(a.start);
+	return nr;
 }
 
 /*********************

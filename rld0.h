@@ -60,8 +60,14 @@ extern "C" {
 	int rld_dump(const rld_t *e, const char *fn);
 	rld_t *rld_restore(const char *fn);
 	rld_t *rld_restore_mmap(const char *fn);
+	// a read-only copy of e, sharing its blocks, with a denser rank index (about a frame per small block) for faster ranks
+	rld_t *rld_dense_view(const rld_t *e);
+	void rld_dense_free(rld_t *d);
+	int64_t rld_file_symbols(const char *fn); // the symbols in an FMD file, from its header; -1 if it is not one
 
 	void rld_itr_init(const rld_t *e, rlditr_t *itr, uint64_t k);
+	// itr at the start of the small block holding symbol k < total, to decode from there with rld_dec(); returns that block's first position
+	uint64_t rld_itr_seek(const rld_t *e, rlditr_t *itr, uint64_t k, uint64_t *cnt);
 	int rld_enc(rld_t *e, rlditr_t *itr, int64_t l, uint8_t c);
 	uint64_t rld_enc_finish(rld_t *e, rlditr_t *itr);
 
@@ -81,6 +87,26 @@ extern "C" {
 #define rld_get_stail(e, itr) ((itr)->shead + (e)->ssize - ((itr)->shead + (e)->ssize - *(itr)->i == RLD_LSIZE? 2 : 1))
 
 #define rld_block_type(x) ((uint64_t)(x)>>62)
+
+// prefetch the rank index entry that rld_locate_blk() reads first for position k
+static inline void rld_prefetch_frame(const rld_t *e, uint64_t k)
+{
+	const uint64_t *z = e->frame + (k >> e->ibits) * e->asize1;
+	__builtin_prefetch(z);
+	__builtin_prefetch(z + e->asize);
+}
+
+// prefetch the first small blocks rld_locate_blk() scans for position k; this
+// reads the index entry, so call rld_prefetch_frame() on k some time before
+static inline void rld_prefetch_blk(const rld_t *e, uint64_t k)
+{
+	const uint64_t *z = e->frame + (k >> e->ibits) * e->asize1;
+	const uint64_t *q = e->z[*z >> RLD_LBITS] + (*z & RLD_LMASK);
+	__builtin_prefetch(q);
+	__builtin_prefetch(q + e->ssize);
+	__builtin_prefetch(q + 2 * e->ssize);
+	__builtin_prefetch(q + 3 * e->ssize);
+}
 
 static inline int64_t rld_dec0(const rld_t *e, rlditr_t *itr, int *c)
 {
